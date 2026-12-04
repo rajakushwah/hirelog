@@ -63,6 +63,8 @@ once your account exists.
 
 Backups: the Postgres volume (`pg_dump`) and the `uploads` volume. With SQLite, copy `backend/data/` while the app is stopped
 (or use `sqlite3 hirelog.db ".backup backup.db"`).
+With SQLite you can also run `python -m app.cli backup <dir>` while the app is running: it writes a consistent database
+snapshot and an uploads tarball. Copy those off the server (e.g. to S3) so a lost volume does not lose your data.
 
 ## Optional Google sign-in
 
