@@ -37,6 +37,15 @@ class Settings(BaseSettings):
 
     allow_registration: bool = True
 
+    # Optional scheduled off-site backup to an S3-compatible bucket (AWS S3, Cloudflare R2, Backblaze B2, Railway Bucket).
+    backup_s3_bucket: str = ""
+    backup_s3_endpoint: str = ""
+    backup_s3_region: str = ""
+    backup_s3_access_key: str = ""
+    backup_s3_secret_key: str = ""
+    backup_s3_prefix: str = "hirelog"
+    backup_interval_hours: int = 24
+
     # Optional Google sign-in (OIDC). Leave empty to use email + password only.
     google_client_id: str = ""
     google_client_secret: str = ""
@@ -80,6 +89,10 @@ class Settings(BaseSettings):
         if self.cookie_secure is not None:
             return self.cookie_secure
         return self.env == "production"
+
+    @property
+    def offsite_backup_enabled(self) -> bool:
+        return bool(self.backup_s3_bucket and self.backup_s3_access_key and self.backup_s3_secret_key)
 
     @property
     def google_enabled(self) -> bool:

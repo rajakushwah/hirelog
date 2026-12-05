@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -39,7 +40,17 @@ async def lifespan(app: FastAPI):
         await run_in_threadpool(run_migrations)
     if s.env == "production" and not s.secure_cookies:
         log.warning("Running in production without secure cookies. Serve over HTTPS and set HIRELOG_COOKIE_SECURE=true.")
+    backup_task = None
+    if s.offsite_backup_enabled and s.is_sqlite:
+        from .offsite import backup_loop
+
+        backup_task = asyncio.create_task(backup_loop(s))
+        log.info("Off-site backup enabled: every %s h to bucket %s", s.backup_interval_hours, s.backup_s3_bucket)
+    elif s.backup_s3_bucket:
+        log.warning("HIRELOG_BACKUP_S3_BUCKET is set but credentials are missing (or the database is not SQLite); off-site backup is off.")
     yield
+    if backup_task:
+        backup_task.cancel()
     await dispose_engine()
 
 

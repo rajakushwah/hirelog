@@ -66,6 +66,10 @@ Backups: the Postgres volume (`pg_dump`) and the `uploads` volume. With SQLite, 
 With SQLite you can also run `python -m app.cli backup <dir>` while the app is running: it writes a consistent database
 snapshot and an uploads tarball. Copy those off the server (e.g. to S3) so a lost volume does not lose your data.
 
+To have the server do this automatically (SQLite only), set `HIRELOG_BACKUP_S3_BUCKET`, `HIRELOG_BACKUP_S3_ACCESS_KEY`,
+`HIRELOG_BACKUP_S3_SECRET_KEY` and, for non-AWS providers, `HIRELOG_BACKUP_S3_ENDPOINT`. A snapshot is uploaded every
+`HIRELOG_BACKUP_INTERVAL_HOURS` (default 24). Set a lifecycle rule on the bucket to expire old copies.
+
 ## Optional Google sign-in
 
 Email + password works with nothing extra. To add "Continue with Google":
