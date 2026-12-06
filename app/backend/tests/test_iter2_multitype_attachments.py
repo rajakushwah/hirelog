@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 load_dotenv("/app/frontend/.env")
 BASE_URL = os.environ.get("EXPO_PUBLIC_BACKEND_URL").rstrip("/")
 API = f"{BASE_URL}/api"
-TOKEN = "test_session_token_123"
+TOKEN = os.environ["HIRELOG_TEST_TOKEN"]  # random per run, seeded by conftest.py
 H = {"Authorization": f"Bearer {TOKEN}"}
 PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8ffff3f0005fe02fea7d6a4"

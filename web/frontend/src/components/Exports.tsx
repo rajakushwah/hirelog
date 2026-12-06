@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { FilePdf, Table } from "@phosphor-icons/react";
 import { downloadFile } from "../api";
+import { useIsPro } from "../billing";
+import { UpgradeCard } from "./Pro";
 import { safeName, todayLocal } from "../util";
 import { InlineSpinner, Sheet } from "./ui";
 
@@ -26,11 +28,15 @@ function useExport() {
 }
 
 export function ExportCard() {
+  const isPro = useIsPro();
   const { busy, msg, run } = useExport();
   const go = (k: Kind) =>
     run(k, undefined, `HireLog_${k === "sheet" ? "All" : "Report"}_${todayLocal()}`, (kind) =>
       kind === "sheet" ? "Spreadsheet downloaded. Open it in Excel or import it into Google Sheets." : "PDF report downloaded.",
     );
+  if (!isPro) {
+    return <UpgradeCard title="Exports are part of Pro" text="Download all your applications as an Excel sheet or a full PDF report with attachments." />;
+  }
   return (
     <div className="settings-group">
       <button className="settings-row" onClick={() => go("sheet")} disabled={!!busy}>
@@ -70,6 +76,7 @@ export function ExportApplicationSheet({
   applicationId: string;
   companyName: string;
 }) {
+  const isPro = useIsPro();
   const { busy, msg, setMsg, run } = useExport();
   const go = (k: Kind) =>
     run(k, applicationId, `HireLog_${safeName(companyName)}_${todayLocal()}`, (kind) =>
@@ -84,7 +91,8 @@ export function ExportApplicationSheet({
     <Sheet open={open} onClose={close} label={`Export ${companyName}`}>
       <h2>Export {companyName}</h2>
       <p className="small" style={{ margin: 0 }}>Only this application, its interview rounds, questions and attachments are included.</p>
-      <button className="sheet-option" onClick={() => go("sheet")} disabled={!!busy}>
+      {!isPro ? <UpgradeCard compact title="Exports are part of Pro" text="Upgrade to download this application as Excel or PDF." /> : null}
+      <button className="sheet-option" onClick={() => go("sheet")} disabled={!!busy || !isPro}>
         <span className="icon-box sm"><Table size={20} weight="bold" /></span>
         <span className="grow">
           <strong>Excel spreadsheet</strong>
@@ -92,7 +100,7 @@ export function ExportApplicationSheet({
         </span>
         {busy === "sheet" ? <InlineSpinner /> : null}
       </button>
-      <button className="sheet-option" onClick={() => go("pdf")} disabled={!!busy}>
+      <button className="sheet-option" onClick={() => go("pdf")} disabled={!!busy || !isPro}>
         <span className="icon-box sm"><FilePdf size={20} weight="bold" /></span>
         <span className="grow">
           <strong>PDF report</strong>

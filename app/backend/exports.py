@@ -300,24 +300,14 @@ def build_pdf(user: dict, apps: list, rounds: list, questions: list, attachments
     return out.getvalue()
 
 
-def build_exports_router(db, get_object) -> APIRouter:
+def build_exports_router(db, get_object, find_session) -> APIRouter:
     router = APIRouter(prefix="/api")
 
     async def _user(authorization: Optional[str], token: Optional[str]) -> dict:
         bearer = None
         if authorization and authorization.lower().startswith("bearer "):
             bearer = authorization.split(" ", 1)[1].strip()
-        bearer = bearer or token
-        if not bearer:
-            raise HTTPException(status_code=401, detail="missing_token")
-        session = await db.user_sessions.find_one({"session_token": bearer}, {"_id": 0})
-        if not session:
-            raise HTTPException(status_code=401, detail="invalid_token")
-        exp = session.get("expires_at")
-        if exp and exp.tzinfo is None:
-            exp = exp.replace(tzinfo=timezone.utc)
-        if exp and exp < datetime.now(timezone.utc):
-            raise HTTPException(status_code=401, detail="expired_token")
+        session = await find_session(bearer or token)
         user = await db.users.find_one({"user_id": session["user_id"]}, {"_id": 0})
         if not user:
             raise HTTPException(status_code=401, detail="user_not_found")
@@ -350,7 +340,8 @@ def build_exports_router(db, get_object) -> APIRouter:
         return Response(
             content=content,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+            headers={"Content-Disposition": f'attachment; filename="{fname}"', "Cache-Control": "no-store",
+                     "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"},
         )
 
     @router.get("/export/pdf")
@@ -367,6 +358,7 @@ def build_exports_router(db, get_object) -> APIRouter:
         label = _safe_name(apps[0]["company_name"]) if application_id else "Report"
         fname = f"InterviewTracker_{label}_{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.pdf"
         return Response(content=content, media_type="application/pdf",
-                        headers={"Content-Disposition": f'inline; filename="{fname}"'})
+                        headers={"Content-Disposition": f'inline; filename="{fname}"', "Cache-Control": "no-store",
+                                 "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"})
 
     return router

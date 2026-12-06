@@ -2,6 +2,7 @@ import { Component, lazy, Suspense, type ErrorInfo, type ReactNode } from "react
 import { Navigate, Route, Routes, useLocation, useSearchParams } from "react-router-dom";
 import { useAuth } from "./auth";
 import { Layout } from "./components/Layout";
+import { MfaGate } from "./components/Mfa";
 import { EmptyState, Spinner } from "./components/ui";
 import { Landing } from "./pages/Landing";
 import { Login } from "./pages/Login";
@@ -24,8 +25,10 @@ const AdminUserPage = lazy(() => admin().then((m) => ({ default: m.AdminUserPage
 const AdminMessagesPage = lazy(() => admin().then((m) => ({ default: m.AdminMessagesPage })));
 const AdminAccessPage = lazy(() => admin().then((m) => ({ default: m.AdminAccessPage })));
 const AdminAuditPage = lazy(() => admin().then((m) => ({ default: m.AdminAuditPage })));
+const Pro = lazy(() => import("./pages/Pro").then((m) => ({ default: m.Pro })));
 const GetApp = lazy(() => import("./pages/GetApp").then((m) => ({ default: m.GetApp })));
 const Search = lazy(() => import("./pages/Search").then((m) => ({ default: m.Search })));
+const Notifications = lazy(() => import("./pages/Notifications").then((m) => ({ default: m.Notifications })));
 
 
 /** Only same-site paths are allowed as a post-login destination (no "//host" or "https://..."). */
@@ -44,7 +47,7 @@ function LoginRoute() {
 
 function AdminOnly({ children }: { children: ReactNode }) {
   const { user } = useAuth();
-  return user?.is_admin ? <>{children}</> : <Navigate to="/" replace />;
+  return user?.is_admin ? <MfaGate>{children}</MfaGate> : <Navigate to="/" replace />;
 }
 
 function Protected({ children }: { children: ReactNode }) {
@@ -105,6 +108,7 @@ export function App() {
           <Route path="rounds/:id" element={<RoundDetail />} />
           <Route path="rounds/:id/edit" element={<RoundForm />} />
           <Route path="get-app" element={<GetApp />} />
+          <Route path="pro" element={<Pro />} />
           <Route path="admin" element={<AdminOnly><AdminOverviewPage /></AdminOnly>} />
           <Route path="admin/users" element={<AdminOnly><AdminUsersPage /></AdminOnly>} />
           <Route path="admin/users/:id" element={<AdminOnly><AdminUserPage /></AdminOnly>} />
@@ -115,6 +119,7 @@ export function App() {
           <Route path="questions/new" element={<QuestionForm />} />
           <Route path="questions/:id/edit" element={<QuestionForm />} />
           <Route path="search" element={<Search />} />
+          <Route path="notifications" element={<Notifications />} />
           <Route path="profile" element={<Profile />} />
           <Route path="*" element={<EmptyState title="Page not found" subtitle="The page you opened doesn't exist." />} />
         </Route>

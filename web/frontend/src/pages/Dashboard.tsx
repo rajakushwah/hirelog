@@ -17,6 +17,7 @@ import {
 } from "@phosphor-icons/react";
 import { api } from "../api";
 import { useAuth } from "../auth";
+import { UpgradeCard } from "../components/Pro";
 import { ErrorNote, Spinner, StatusBadge } from "../components/ui";
 import { useTheme } from "../theme";
 import type { DashboardStats } from "../types";
@@ -83,6 +84,13 @@ export function Dashboard() {
               <CalendarCheck size={18} weight="bold" /> View interviews
             </button>
           </div>
+
+          {data!.analytics_locked ? (
+            <UpgradeCard
+              title="Charts and analytics are part of Pro"
+              text="See your status breakdown, applications by month and interview rounds by company."
+            />
+          ) : null}
 
           <div className="charts">
             {pieData.length > 0 ? (

@@ -61,10 +61,19 @@ class User(Base):
     disabled_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime)
     last_login_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime)
     last_active_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, index=True)
+    # Authenticator-app (TOTP) secret, base32. Required before an admin can use the admin API.
+    totp_secret: Mapped[Optional[str]] = mapped_column(String(64))
+    totp_pending_secret: Mapped[Optional[str]] = mapped_column(String(64))
+    # Last accepted 30-second time step, so a code can't be replayed within its window.
+    totp_last_step: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     @property
     def has_password(self) -> bool:
         return self.password_hash is not None
+
+    @property
+    def mfa_enabled(self) -> bool:
+        return self.totp_secret is not None
 
     @property
     def is_disabled(self) -> bool:
@@ -92,6 +101,8 @@ class UserSession(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     last_seen_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
+    # When this session last passed an authenticator-app check.
+    mfa_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime)
 
     user: Mapped[User] = relationship(lazy="joined", innerjoin=True)
 
@@ -244,6 +255,81 @@ class DownloadEvent(Base):
     platform: Mapped[str] = mapped_column(String(20))
     version: Mapped[str] = mapped_column(String(40), default="")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, index=True)
+
+
+class Subscription(Base):
+    """A user's Pro plan. No row means Free.
+
+    Pro comes either from a paid Razorpay subscription (paid_until is the end of the paid period) or from a
+    complimentary grant (comp_reason set; comp_until empty means no end date).
+    """
+
+    __tablename__ = "subscriptions"
+
+    user_id: Mapped[str] = mapped_column(String(40), ForeignKey("users.user_id", ondelete="CASCADE"), primary_key=True)
+    razorpay_subscription_id: Mapped[Optional[str]] = mapped_column(String(64), unique=True)
+    status: Mapped[str] = mapped_column(String(20), default="none")
+    paid_until: Mapped[Optional[datetime]] = mapped_column(UTCDateTime)
+    cancel_at_period_end: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    comp_reason: Mapped[str] = mapped_column(String(40), default="")
+    comp_until: Mapped[Optional[datetime]] = mapped_column(UTCDateTime)
+    # Creation time of the newest webhook applied, so a late-delivered older event can't roll the state back.
+    last_event_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)
+
+
+class Payment(Base):
+    """A captured subscription charge, as reported by a verified Razorpay webhook. Amounts are in paise."""
+
+    __tablename__ = "payments"
+
+    payment_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[Optional[str]] = mapped_column(String(40), ForeignKey("users.user_id", ondelete="SET NULL"), index=True)
+    razorpay_subscription_id: Mapped[str] = mapped_column(String(64), default="")
+    amount: Mapped[int] = mapped_column(Integer)
+    currency: Mapped[str] = mapped_column(String(3), default="INR")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, index=True)
+
+
+class BillingEvent(Base):
+    """Razorpay webhook event ids already processed, so retried deliveries are applied once."""
+
+    __tablename__ = "billing_events"
+
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    event: Mapped[str] = mapped_column(String(60))
+    received_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class Notification(Base):
+    """An in-app notification for one recipient. Admin events are fanned out as one row per admin."""
+
+    __tablename__ = "notifications"
+    __table_args__ = (Index("ix_notifications_user_created", "user_id", "created_at"),)
+
+    notification_id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("ntf"))
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.user_id", ondelete="CASCADE"))
+    kind: Mapped[str] = mapped_column(String(30))
+    # Shown only to admin sessions that passed two-step sign-in; these rows carry other users' details.
+    admin_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    title: Mapped[str] = mapped_column(String(120))
+    body: Mapped[str] = mapped_column(String(500), default="")
+    link: Mapped[str] = mapped_column(String(200), default="")
+    # Similar events close together are merged into one row ("3 app downloads").
+    count: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, index=True)
+    read_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime)
+
+
+class NotificationPref(Base):
+    """A user's choice for one kind of notification. No row means the default (on)."""
+
+    __tablename__ = "notification_prefs"
+
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.user_id", ondelete="CASCADE"), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(30), primary_key=True)
+    in_app: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
 class AdminAuditLog(Base):

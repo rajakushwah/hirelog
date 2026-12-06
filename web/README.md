@@ -99,8 +99,8 @@ The careers roles and About text in `frontend/src/pages/Landing.tsx` are placeho
 The app is for members only. The home page "Downloads" section asks visitors to sign up (or sign in); after signing in
 they land on **Get the app** (`/get-app`, also in the sidebar and Profile) with the Android APK and iOS "coming soon".
 
-The Android beta is **invite-only**: members click "Request access" (optional note), and an admin approves or rejects it
-under **Admin → App access** (or from the user's page). Only then does the download appear. Approval can be revoked at
+The Android app is part of **Pro**: Pro members (and admins) get the download straight away, and Free members see an
+upgrade prompt. An admin can still approve individual Free users under **Admin → App access** (or from the user's page). Approval can be revoked at
 any time, admins always have access, and every decision is in the audit log. Both `/api/downloads/android` and the APK
 itself return 403 unless the signed-in user is approved, so the check can't be skipped from the browser.
 
@@ -118,6 +118,43 @@ version. To host it elsewhere instead, set `HIRELOG_ANDROID_APK_URL` (https) and
 
 Verify the signing certificate before publishing:
 `apksigner verify --print-certs hirelog.apk` (it must be your release key, RSA 2048+ or EC P-256, SHA-256 digest).
+
+## Free and Pro plans
+
+Every account is **Free** unless it has **Pro** (₹99/month, `HIRELOG_PRO_PRICE_INR`):
+
+| | Free | Pro |
+| --- | --- | --- |
+| Applications | up to 5 | unlimited |
+| Attachments | 5 MB per file, 50 MB total | `HIRELOG_MAX_UPLOAD_MB` per file, 2 GB total |
+| Dashboard charts | no | yes |
+| PDF / Excel export | no | yes |
+| Android app | no (unless an admin approves it) | yes |
+
+Limits are enforced by the API (`app/plans.py`), so they can't be bypassed from the browser. Going over a limit returns
+`402` with `application_limit`, `storage_limit` or `pro_required` (oversized files return `413 plan_file_limit`).
+Nothing is ever deleted when an account drops to Free: existing data stays, only adding more is blocked.
+
+Accounts that existed before plans were added were moved to Pro for free as **early supporters**, with no end date.
+Admins always have every feature, and can give any user Pro for 30 days, 90 days, a year or with no end date (user page →
+"Give Pro"). Every grant and removal is in the audit log.
+
+**Payments (Razorpay Subscriptions).** Users upgrade from the **Pro** page (`/pro`). Razorpay Checkout charges the first
+month and sets up UPI AutoPay, card or netbanking mandates for renewals.
+
+1. In the Razorpay dashboard, finish KYC and create a monthly plan for ₹99 (Subscriptions → Plans). Copy the plan id.
+2. Create API keys (start with Test mode keys) and a webhook pointing to `<PUBLIC_ORIGIN>/api/billing/webhook` with a
+   secret you generate (for example `openssl rand -hex 32`). Enable the `subscription.*` events.
+3. Set `HIRELOG_RAZORPAY_KEY_ID`, `HIRELOG_RAZORPAY_KEY_SECRET`, `HIRELOG_RAZORPAY_WEBHOOK_SECRET` and
+   `HIRELOG_RAZORPAY_PLAN_ID` as environment variables (Railway → Variables). Never put them in code or commit them.
+
+Payments are only trusted when Razorpay proves them: the checkout result must carry a valid HMAC-SHA256 signature (made
+with the key secret), after which the server fetches the subscription from Razorpay itself, and webhooks are accepted
+only with a valid `X-Razorpay-Signature`. Each webhook event is applied once. Cancelling keeps Pro until the end of
+the paid month. Deleting an account (by the user or an admin) cancels the Razorpay subscription first, so nobody is
+charged after leaving. When the keys are set, the Content-Security-Policy additionally allows
+`checkout.razorpay.com` scripts and `api.razorpay.com` frames; without them the policy stays fully self-only.
+The admin overview shows Pro users, paying subscribers, monthly recurring revenue and revenue received.
 
 ## Admin portal
 
@@ -157,6 +194,8 @@ All settings are environment variables with the `HIRELOG_` prefix (see `backend/
 | `HIRELOG_ALLOWED_HOSTS` | `["localhost","127.0.0.1"]` |
 | `HIRELOG_SESSION_IDLE_HOURS` / `_ABSOLUTE_DAYS` | `12` / `7` |
 | `HIRELOG_ALLOW_REGISTRATION` | `true` |
+| `HIRELOG_RAZORPAY_KEY_ID` / `_KEY_SECRET` / `_WEBHOOK_SECRET` / `_PLAN_ID` | empty (upgrading off) |
+| `HIRELOG_PRO_PRICE_INR` | `99` |
 
 ## Security design
 

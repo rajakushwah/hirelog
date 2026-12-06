@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 
 from ..deps import DB, CurrentUser
 from ..models import Application, InterviewRound, Question
+from ..plans import limits_of
 from ..schemas import IN_PROGRESS_STATUSES, OFFER_STATUSES, RoundOut
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
@@ -41,6 +42,7 @@ class DashboardOut(BaseModel):
     applications_by_month: list[MonthCount]
     rounds_by_company: list[CompanyCount]
     upcoming_rounds: list[RoundOut]
+    analytics_locked: bool = False
 
 
 @router.get("/stats", response_model=DashboardOut)
@@ -94,6 +96,7 @@ async def dashboard_stats(user: CurrentUser, db: DB, today: Optional[date] = Non
     )).all()
 
     total_questions = await db.scalar(select(func.count()).select_from(Question).where(Question.user_id == uid)) or 0
+    locked = not (await limits_of(db, user)).analytics
 
     return DashboardOut(
         total_companies=total_companies,
@@ -105,8 +108,11 @@ async def dashboard_stats(user: CurrentUser, db: DB, today: Optional[date] = Non
         rejections=status_counts.get("Rejected", 0),
         in_progress=sum(status_counts.get(s, 0) for s in IN_PROGRESS_STATUSES),
         total_questions=total_questions,
-        status_distribution=[StatusCount(status=s, count=n) for s, n in sorted(status_counts.items(), key=lambda x: -x[1])],
-        applications_by_month=[MonthCount(month=k, count=v) for k, v in sorted(by_month.items())][-6:],
-        rounds_by_company=[CompanyCount(company=c, count=n) for c, n in company_rows],
+        status_distribution=[] if locked else [
+            StatusCount(status=s, count=n) for s, n in sorted(status_counts.items(), key=lambda x: -x[1])
+        ],
+        applications_by_month=[] if locked else [MonthCount(month=k, count=v) for k, v in sorted(by_month.items())][-6:],
+        rounds_by_company=[] if locked else [CompanyCount(company=c, count=n) for c, n in company_rows],
         upcoming_rounds=[RoundOut.model_validate(r) for r in upcoming],
+        analytics_locked=locked,
     )

@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { Bell, DeviceMobile, Devices, DownloadSimple, Moon, ShieldCheck, SignOut, Trash } from "@phosphor-icons/react";
+import { Bell, CaretRight, Crown, DeviceMobile, Devices, DownloadSimple, Moon, ShieldCheck, SignOut, Trash } from "@phosphor-icons/react";
 import { useAuth } from "../auth";
+import { PRO_PATH, useBilling } from "../billing";
+import { ProBadge } from "../components/Pro";
 import { GET_APP_PATH } from "../components/AndroidDownload";
 import { ExportCard } from "../components/Exports";
 import { ConfirmSheet, ErrorNote, Field } from "../components/ui";
@@ -17,6 +19,8 @@ const APPEARANCE: { value: ThemePreference; label: string }[] = [
 
 export function Profile() {
   const { user, logout, deleteAccount } = useAuth();
+  const { data: billing } = useBilling();
+  const paying = !!billing?.subscription.paid_until && !billing.subscription.cancel_at_period_end && new Date(billing.subscription.paid_until) > new Date();
   const { preference, setPreference } = useTheme();
   const [reminders, setReminders] = useReminderSetting();
   const [sheet, setSheet] = useState<"logout" | "everywhere" | "delete" | null>(null);
@@ -57,6 +61,24 @@ export function Profile() {
         </div>
       </div>
 
+      <div className="section-head"><h2>Plan</h2></div>
+      <div className="settings-group">
+        <Link className="settings-row" to={PRO_PATH}>
+          <span className="icon-box sm"><Crown size={20} weight="bold" /></span>
+          <span className="grow">
+            <strong className="row" style={{ gap: 8 }}>
+              {billing?.plan === "pro" ? <>HireLog Pro <ProBadge small /></> : "Free plan"}
+            </strong>
+            <span className="small">
+              {billing?.plan === "pro"
+                ? "Unlimited applications, exports, analytics and the Android app."
+                : `Up to 5 applications. Upgrade to Pro for ₹${billing?.price_inr ?? 99}/month to unlock everything.`}
+            </span>
+          </span>
+          <CaretRight size={18} />
+        </Link>
+      </div>
+
       <div className="section-head"><h2>Appearance</h2></div>
       <div className="settings-group">
         <div className="settings-row">
@@ -95,7 +117,7 @@ export function Profile() {
           <span className="icon-box sm"><DeviceMobile size={20} weight="bold" /></span>
           <span className="grow">
             <strong>Get the app</strong>
-            <span className="small">Request access to the Android beta. iPhone app coming soon.</span>
+            <span className="small">Android app included with Pro. iPhone app coming soon.</span>
           </span>
           <DownloadSimple size={20} />
         </Link>
@@ -135,7 +157,7 @@ export function Profile() {
           <span className="icon-box sm" style={{ color: "var(--error)" }}><Trash size={20} weight="bold" /></span>
           <span className="grow">
             <strong>Delete account</strong>
-            <span className="small">Permanently removes your account, applications, rounds, questions and files.</span>
+            <span className="small">Permanently removes your account, applications, rounds, questions and files{paying ? ", and cancels your Pro subscription" : ""}.</span>
           </span>
         </button>
       </div>

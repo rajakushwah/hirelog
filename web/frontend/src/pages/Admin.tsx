@@ -23,6 +23,8 @@ import {
   CaretRight,
   CheckCircle,
   ChartLine,
+  Crown,
+  CurrencyInr,
   Envelope,
   EnvelopeOpen,
   HardDrives,
@@ -37,7 +39,9 @@ import {
   UserCirclePlus,
   Users,
 } from "@phosphor-icons/react";
-import { api } from "../api";
+import { api, ApiError } from "../api";
+import { CodeField, MFA_REAUTH, verifyMfaCode } from "../components/Mfa";
+import { ProBadge } from "../components/Pro";
 import { ChipRow, ConfirmSheet, EmptyState, ErrorNote, Field, KV, Spinner } from "../components/ui";
 import { useBack } from "../nav";
 import { useTheme } from "../theme";
@@ -192,6 +196,14 @@ export function AdminOverviewPage() {
             <Metric icon={<AndroidLogo size={22} weight="fill" color={colors.info} />} label="App downloads" value={data!.downloads_total} hint={`by ${data!.downloaders} user${data!.downloaders === 1 ? "" : "s"} · ${data!.downloads_window} in the last ${range}`} onClick={() => nav("/admin/users?filter=downloaded")} />
           </div>
 
+          <h2 className="section-title">Subscriptions</h2>
+          <div className="stat-grid">
+            <Metric icon={<Crown size={22} weight="fill" color={colors.brandSecondary} />} label="Pro users" value={data!.pro_users} hint={`${data!.users_total - data!.pro_users} on Free`} onClick={() => nav("/admin/users?filter=pro")} />
+            <Metric icon={<Crown size={22} weight="fill" color={colors.success} />} label="Paying subscribers" value={data!.paying_users} hint="Paid through Razorpay" />
+            <Metric icon={<CurrencyInr size={22} weight="fill" color={colors.brandPrimary} />} label="Monthly recurring" value={inr(data!.mrr_inr)} hint="Subscriptions set to renew" />
+            <Metric icon={<CurrencyInr size={22} weight="fill" color={colors.info} />} label="Revenue" value={inr(data!.revenue_window_inr)} hint={`in the last ${range} · ${inr(data!.revenue_total_inr)} all time`} />
+          </div>
+
           <div className="charts">
             <ChartCard title="User growth">
               <ComposedChart data={series} margin={{ left: -20, right: 8 }}>
@@ -280,9 +292,11 @@ export function AdminOverviewPage() {
   );
 }
 
-const USER_FILTERS = ["All", "Active (30 days)", "Inactive", "Downloaded app", "Disabled", "Admins"] as const;
+const USER_FILTERS = ["All", "Pro", "Free", "Active (30 days)", "Inactive", "Downloaded app", "Disabled", "Admins"] as const;
 const FILTER_PARAM: Record<(typeof USER_FILTERS)[number], string> = {
   All: "all",
+  Pro: "pro",
+  Free: "free",
   "Active (30 days)": "active",
   Inactive: "inactive",
   "Downloaded app": "downloaded",
@@ -342,7 +356,10 @@ export function AdminUsersPage() {
               <button key={u.user_id} className="list-card" onClick={() => nav(`/admin/users/${u.user_id}`)}>
                 <span className="avatar sm">{u.name?.[0]?.toUpperCase() ?? "U"}</span>
                 <span className="grow">
-                  <span className="company truncate">{u.name}</span>
+                  <span className="row" style={{ gap: 6, minWidth: 0 }}>
+                    <span className="company truncate">{u.name}</span>
+                    {u.plan === "pro" ? <ProBadge small /> : null}
+                  </span>
                   <span className="role truncate">{u.email}</span>
                   <span className="meta">
                     Joined {new Date(u.created_at).toLocaleDateString(undefined, { dateStyle: "medium" })} · {u.last_active_at ? `Active ${ago(u.last_active_at)}` : "Not active yet"}
@@ -465,7 +482,20 @@ export function AdminAccessPage() {
   );
 }
 
-type Action = "disable" | "enable" | "signout" | "grant" | "revoke" | "delete";
+type Action = "disable" | "enable" | "signout" | "grant" | "revoke" | "delete" | "give_pro" | "remove_pro";
+
+const PLAN_SOURCE: Record<string, string> = {
+  staff: "Pro (admin account)",
+  paid: "Pro (paid subscription)",
+  early_supporter: "Pro (early supporter, free)",
+  admin: "Pro (given by an admin)",
+};
+const PRO_DAYS = [
+  { label: "30 days", days: 30 },
+  { label: "90 days", days: 90 },
+  { label: "1 year", days: 365 },
+  { label: "No end date", days: null },
+] as const;
 
 const ACTION_COPY: Record<Action, { title: string; message: string; label: string }> = {
   disable: { title: "Disable this account?", message: "They are signed out everywhere and can't sign in until you enable the account again. Their data is kept.", label: "Disable account" },
@@ -473,8 +503,12 @@ const ACTION_COPY: Record<Action, { title: string; message: string; label: strin
   signout: { title: "Sign out of all devices?", message: "Every active session for this user ends now. They can sign back in straight away.", label: "Sign out everywhere" },
   grant: { title: "Make this user an admin?", message: "Admins can see every user's account details and usage, and can disable or delete accounts.", label: "Make admin" },
   revoke: { title: "Remove admin access?", message: "They keep their account but lose access to the admin portal.", label: "Remove admin" },
-  delete: { title: "Delete this user and all their data?", message: "Applications, interview rounds, questions and attachments are deleted permanently. This can't be undone.", label: "Delete permanently" },
+  delete: { title: "Delete this user and all their data?", message: "Applications, interview rounds, questions and attachments are deleted permanently. Any Pro subscription is cancelled. This can't be undone.", label: "Delete permanently" },
+  give_pro: { title: "Give this user Pro for free?", message: "They get every Pro feature without paying. A paid subscription, if they have one, keeps running separately.", label: "Give Pro" },
+  remove_pro: { title: "Remove free Pro?", message: "Their account moves to Free unless they also have a paid subscription. Nothing is deleted.", label: "Remove free Pro" },
 };
+
+const inr = (n: number) => `₹${n.toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
 
 export function AdminUserPage() {
   const { id = "" } = useParams();
@@ -483,6 +517,8 @@ export function AdminUserPage() {
   const qc = useQueryClient();
   const [action, setAction] = useState<Action | null>(null);
   const [confirmEmail, setConfirmEmail] = useState("");
+  const [proDays, setProDays] = useState<number | null>(30);
+  const [code, setCode] = useState("");
 
   const { data: u, isLoading, error } = useQuery({
     queryKey: ["admin", "user", id],
@@ -492,16 +528,20 @@ export function AdminUserPage() {
   const run = useMutation({
     mutationFn: async (a: Action) => {
       const base = `/admin/users/${encodeURIComponent(id)}`;
+      if (code) await verifyMfaCode(code);
       if (a === "disable") return api(`${base}/disable`, { method: "POST" });
       if (a === "enable") return api(`${base}/enable`, { method: "POST" });
       if (a === "signout") return api(`${base}/signout`, { method: "POST" });
       if (a === "grant") return api(`${base}/admin`, { method: "POST" });
       if (a === "revoke") return api(`${base}/admin`, { method: "DELETE" });
+      if (a === "give_pro") return api(`${base}/pro`, { json: { days: proDays } });
+      if (a === "remove_pro") return api(`${base}/pro`, { method: "DELETE" });
       return api(base, { method: "DELETE", json: { confirm_email: confirmEmail } });
     },
     onSuccess: (_r, a) => {
       setAction(null);
       setConfirmEmail("");
+      setCode("");
       qc.invalidateQueries({ queryKey: ["admin"] });
       if (a === "delete") nav("/admin/users", { replace: true });
     },
@@ -512,12 +552,14 @@ export function AdminUserPage() {
   const open = (a: Action) => {
     run.reset();
     setConfirmEmail("");
+    setCode("");
     setAction(a);
   };
 
   if (isLoading) return <Spinner />;
   if (error || !u) return <div className="page admin-page"><ErrorNote error={error} /></div>;
   const disabled = !!u.disabled_at;
+  const needsCode = run.error instanceof ApiError && (run.error.detail === MFA_REAUTH || (!!code && run.error.detail === "invalid_code"));
 
   return (
     <div className="page admin-page">
@@ -546,9 +588,19 @@ export function AdminUserPage() {
         <KV label="Joined" value={dateTime(u.created_at)} />
         <KV label="Last sign-in" value={dateTime(u.last_login_at)} />
         <KV label="Last active" value={u.last_active_at ? `${ago(u.last_active_at)} (${dateTime(u.last_active_at)})` : "Never"} />
+        <KV label="Plan" value={u.plan === "pro" ? PLAN_SOURCE[u.plan_source] ?? "Pro" : "Free"} />
+        {u.subscription_status !== "none" ? (
+          <KV
+            label="Subscription"
+            value={`${u.subscription_status}${u.paid_until ? ` · paid until ${dateTime(u.paid_until)}` : ""}${u.cancel_at_period_end ? " · won't renew" : ""}`}
+          />
+        ) : null}
+        {u.comp_until ? <KV label="Free Pro ends" value={dateTime(u.comp_until)} /> : null}
+        <KV label="Payments" value={u.payments_inr ? inr(u.payments_inr) : "None"} />
         <KV label="App access" value={ACCESS_LABEL[u.app_access]} />
         <KV label="Android app" value={u.apk_downloads ? `Downloaded ${u.apk_downloads}× · last ${dateTime(u.last_download_at)}` : "Not downloaded"} />
         <KV label="Sign-in methods" value={[u.has_password ? "Password" : "", u.google_linked ? "Google" : ""].filter(Boolean).join(", ") || "None"} />
+        {u.is_admin ? <KV label="Two-step sign-in" value={u.mfa_enabled ? "On" : "Not set up yet"} /> : null}
         <KV label="Status" value={disabled ? `Disabled ${dateTime(u.disabled_at)}` : "Active"} />
         <KV label="User ID" value={u.user_id} />
       </div>
@@ -574,6 +626,11 @@ export function AdminUserPage() {
           ) : !u.is_admin ? (
             <button className="btn btn-tint" onClick={() => access.mutate("reject")} disabled={access.isPending}><XCircle size={18} weight="bold" /> Revoke app access</button>
           ) : null}
+          {!u.is_admin && ["admin", "early_supporter"].includes(u.plan_source) ? (
+            <button className="btn btn-tint" onClick={() => open("remove_pro")}><Crown size={18} weight="bold" /> Remove free Pro</button>
+          ) : !u.is_admin && u.plan === "free" ? (
+            <button className="btn btn-tint" onClick={() => open("give_pro")}><Crown size={18} weight="bold" /> Give Pro</button>
+          ) : null}
           <button className="btn btn-danger" onClick={() => open("delete")}><Trash size={18} weight="bold" /> Delete user</button>
         </div>
       </div>
@@ -584,13 +641,23 @@ export function AdminUserPage() {
         message={action ? ACTION_COPY[action].message : ""}
         confirmLabel={action ? ACTION_COPY[action].label : ""}
         busy={run.isPending}
-        confirmDisabled={action === "delete" && confirmEmail.trim().toLowerCase() !== u.email.toLowerCase()}
+        confirmDisabled={(action === "delete" && confirmEmail.trim().toLowerCase() !== u.email.toLowerCase()) || (needsCode && code.length !== 6)}
         onConfirm={() => action && run.mutate(action)}
         onCancel={() => setAction(null)}
       >
         {action === "delete" ? (
           <Field label={`Type ${u.email} to confirm`} value={confirmEmail} onChange={(e) => setConfirmEmail(e.target.value)} autoComplete="off" />
         ) : null}
+        {action === "give_pro" ? (
+          <div className="segment" role="radiogroup" aria-label="How long">
+            {PRO_DAYS.map((o) => (
+              <button key={o.label} type="button" role="radio" aria-checked={proDays === o.days} className={proDays === o.days ? "selected" : ""} onClick={() => setProDays(o.days)}>
+                {o.label}
+              </button>
+            ))}
+          </div>
+        ) : null}
+        {needsCode ? <CodeField value={code} onChange={setCode} /> : null}
         <ErrorNote error={run.error} />
       </ConfirmSheet>
     </div>
@@ -639,7 +706,7 @@ export function AdminMessagesPage() {
               <div className="row">
                 <div className="grow" style={{ minWidth: 0 }}>
                   <span className="company truncate">{m.name}</span>
-                  <a className="role truncate" href={`mailto:${m.email}`}>{m.email}</a>
+                  <a className="role truncate" href={`mailto:${encodeURIComponent(m.email)}`}>{m.email}</a>
                 </div>
                 <span className="tag">{m.topic}</span>
               </div>
@@ -682,6 +749,8 @@ const ACTION_LABELS: Record<string, string> = {
   approve_app_access: "Approved app access",
   reject_app_access: "Rejected app access",
   revoke_app_access: "Revoked app access",
+  grant_pro: "Gave Pro",
+  revoke_pro: "Removed free Pro",
 };
 
 export function AdminAuditPage() {

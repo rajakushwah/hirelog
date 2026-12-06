@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import {
   ArrowRight,
@@ -10,12 +11,14 @@ import {
   ChatCircleText,
   CheckCircle,
   Confetti,
+  Crown,
   FileArrowDown,
   Heart,
   HouseLine,
   Leaf,
   List,
   LockKey,
+  Minus,
   Paperclip,
   Rocket,
   ShieldCheck,
@@ -26,6 +29,7 @@ import {
 import { api } from "../api";
 import { AndroidDownloadSection } from "../components/AndroidDownload";
 import { ErrorNote, Field, InlineSpinner, TextArea } from "../components/ui";
+import type { AuthConfig } from "../types";
 import "../landing.css";
 import { Logo } from "../components/Logo";
 
@@ -33,6 +37,7 @@ const NAV = [
   { id: "features", label: "Features" },
   { id: "how", label: "How it works" },
   { id: "about", label: "About" },
+  { id: "pricing", label: "Pricing" },
   { id: "careers", label: "Careers" },
   { id: "downloads", label: "Downloads" },
   { id: "contact", label: "Contact" },
@@ -186,7 +191,7 @@ export function Landing() {
                 <Link className="btn btn-outline lg" to="/login">Sign in</Link>
               </div>
               <ul className="lp-ticks">
-                <li><CheckCircle size={18} weight="fill" /> Free forever for personal use</li>
+                <li><CheckCircle size={18} weight="fill" /> Free plan forever. Upgrade to Pro anytime</li>
                 <li><CheckCircle size={18} weight="fill" /> Private by default. No ads, no trackers</li>
               </ul>
             </div>
@@ -207,7 +212,7 @@ export function Landing() {
               ["10", "application statuses"],
               ["8", "interview types incl. AI"],
               ["13", "question categories"],
-              ["1-click", "Excel & PDF export"],
+              ["1-click", "Excel & PDF export on Pro"],
             ].map(([v, l]) => (
               <div key={l} className="lp-stat"><strong>{v}</strong><span>{l}</span></div>
             ))}
@@ -247,6 +252,8 @@ export function Landing() {
             <PipelineShowcase />
           </div>
         </section>
+
+        <Pricing />
 
         {/* About */}
         <section id="about" className="lp-section">
@@ -345,6 +352,59 @@ export function Landing() {
         </div>
       </footer>
     </div>
+  );
+}
+
+const PLAN_ROWS: [string, string | boolean, string | boolean][] = [
+  ["Applications", "Up to 5", "Unlimited"],
+  ["Interview rounds, questions and notes", true, true],
+  ["Calendar invites and reminders", true, true],
+  ["Attachments", "5 MB files · 50 MB total", "25 MB files · 2 GB total"],
+  ["Dashboard charts and analytics", false, true],
+  ["PDF and Excel exports", false, true],
+  ["Android app", false, true],
+];
+
+function PlanValue({ v }: { v: string | boolean }) {
+  if (v === true) return <CheckCircle size={20} weight="fill" className="lp-plan-yes" aria-label="Included" />;
+  if (v === false) return <Minus size={20} className="lp-plan-no" aria-label="Not included" />;
+  return <>{v}</>;
+}
+
+function Pricing() {
+  const { data } = useQuery({ queryKey: ["auth-config"], queryFn: () => api<AuthConfig>("/auth/config"), staleTime: 5 * 60_000 });
+  const price = data?.pro_price_inr ?? 99;
+  return (
+    <section id="pricing" className="lp-section">
+      <div className="lp-wrap">
+        <SectionHead eyebrow="Pricing" title="Start free. Go Pro when you need more." text="No ads, no data selling, on either plan. Cancel Pro anytime." />
+        <div className="lp-plans">
+          {(["free", "pro"] as const).map((plan) => (
+            <article key={plan} className={`lp-plan${plan === "pro" ? " pro" : ""}`}>
+              <div className="lp-plan-head">
+                <h3>{plan === "pro" ? <><Crown size={20} weight="fill" /> Pro</> : "Free"}</h3>
+                <p className="lp-plan-price">
+                  <strong>₹{plan === "pro" ? price : 0}</strong> {plan === "pro" ? "/ month" : "forever"}
+                </p>
+                <p className="lp-plan-sub">{plan === "pro" ? "For an active, serious job search." : "For getting organised."}</p>
+              </div>
+              <ul className="lp-plan-list">
+                {PLAN_ROWS.map(([label, free, pro]) => (
+                  <li key={label}>
+                    <span>{label}</span>
+                    <span className="lp-plan-val"><PlanValue v={plan === "pro" ? pro : free} /></span>
+                  </li>
+                ))}
+              </ul>
+              <Link className={`btn lg ${plan === "pro" ? "btn-coral" : "btn-outline"}`} to={`/login?mode=signup${plan === "pro" ? "&next=%2Fpro" : ""}`}>
+                {plan === "pro" ? "Get Pro" : "Create free account"}
+              </Link>
+            </article>
+          ))}
+        </div>
+        <p className="lp-plan-fine">Pro renews monthly through Razorpay with UPI AutoPay, card or netbanking.</p>
+      </div>
+    </section>
   );
 }
 

@@ -1,12 +1,19 @@
 import asyncio
+import hashlib
+import io
 import logging
 import os
 import re
+import secrets
+import time
 import uuid
-from contextlib import suppress
+import zipfile
+from collections import deque
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import quote
 
 import httpx
 import requests
@@ -90,7 +97,11 @@ INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("user_id", ASCENDING)], name="user_id_unique", unique=True),
     ],
     "user_sessions": [
-        IndexModel([("session_token", ASCENDING)], name="session_token_unique", unique=True),
+        # Sessions are looked up by a SHA-256 of the token; raw tokens from before that change are migrated on use.
+        IndexModel([("token_hash", ASCENDING)], name="token_hash_unique", unique=True,
+                   partialFilterExpression={"token_hash": {"$type": "string"}}),
+        IndexModel([("session_token", ASCENDING)], name="session_token_legacy", unique=True,
+                   partialFilterExpression={"session_token": {"$type": "string"}}),
         IndexModel([("user_id", ASCENDING)], name="user_id_idx"),
         IndexModel([("expires_at", ASCENDING)], name="expires_at_ttl", expireAfterSeconds=0),
     ],
@@ -116,6 +127,9 @@ INDEXES: dict[str, list[IndexModel]] = {
 
 
 async def ensure_indexes() -> None:
+    # The old index was unique on session_token for every row, which breaks once migrated rows drop that field.
+    with suppress(Exception):
+        await db.user_sessions.drop_index("session_token_unique")
     for collection, models in INDEXES.items():
         for model in models:
             try:
@@ -124,7 +138,21 @@ async def ensure_indexes() -> None:
                 logging.getLogger(__name__).error("ensure_indexes(%s.%s): %s", collection, model.document["name"], exc)
 
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    index_task = asyncio.create_task(ensure_indexes())
+    try:
+        await run_in_threadpool(init_storage)
+    except Exception as exc:
+        logging.getLogger(__name__).error("storage init on startup: %s", exc)
+    yield
+    index_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await index_task
+    client.close()
+
+
+app = FastAPI(lifespan=lifespan)
 
 
 @app.get("/health", include_in_schema=False)
@@ -209,11 +237,21 @@ class QuestionIn(BaseModel):
 
 
 # ---------- Auth ----------
-async def get_current_user(authorization: Optional[str] = Header(None)) -> dict:
-    if not authorization or not authorization.lower().startswith("bearer "):
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+async def find_session(token: Optional[str]) -> dict:
+    """Valid session for a bearer token, or 401. Only token hashes are stored; older raw tokens are upgraded here."""
+    if not token or len(token) > 200:
         raise HTTPException(status_code=401, detail="missing_token")
-    token = authorization.split(" ", 1)[1].strip()
-    session = await db.user_sessions.find_one({"session_token": token}, {"_id": 0})
+    h = hash_token(token)
+    session = await db.user_sessions.find_one({"token_hash": h})
+    if session is None:
+        session = await db.user_sessions.find_one({"session_token": token})
+        if session is not None:
+            with suppress(Exception):
+                await db.user_sessions.update_one({"_id": session["_id"]}, {"$set": {"token_hash": h}, "$unset": {"session_token": ""}})
     if not session:
         raise HTTPException(status_code=401, detail="invalid_token")
     exp = session.get("expires_at")
@@ -221,6 +259,17 @@ async def get_current_user(authorization: Optional[str] = Header(None)) -> dict:
         exp = exp.replace(tzinfo=timezone.utc)
     if exp and exp < utcnow():
         raise HTTPException(status_code=401, detail="expired_token")
+    return session
+
+
+def bearer_token(authorization: Optional[str]) -> Optional[str]:
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization.split(" ", 1)[1].strip()
+    return None
+
+
+async def get_current_user(authorization: Optional[str] = Header(None)) -> dict:
+    session = await find_session(bearer_token(authorization))
     user = await db.users.find_one({"user_id": session["user_id"]}, {"_id": 0})
     if not user:
         raise HTTPException(status_code=401, detail="user_not_found")
@@ -241,9 +290,10 @@ async def auth_session(payload: SessionRequest):
     email = data.get("email")
     name = data.get("name") or email
     picture = data.get("picture")
-    session_token = data.get("session_token")
-    if not email or not session_token:
+    if not email or not data.get("session_token"):
         raise HTTPException(status_code=401, detail="bad_session_data")
+    # Our own token, not the one the auth provider returned, so a token issued for another app is never a session here.
+    session_token = secrets.token_urlsafe(32)
 
     existing = await db.users.find_one({"email": email}, {"_id": 0})
     if existing:
@@ -267,7 +317,7 @@ async def auth_session(payload: SessionRequest):
 
     await db.user_sessions.insert_one(
         {
-            "session_token": session_token,
+            "token_hash": hash_token(session_token),
             "user_id": user_id,
             "created_at": utcnow(),
             "expires_at": utcnow() + timedelta(days=7),
@@ -283,8 +333,9 @@ async def auth_me(user: dict = Depends(get_current_user)):
 
 @api_router.post("/auth/logout")
 async def auth_logout(authorization: Optional[str] = Header(None)):
-    if authorization and authorization.lower().startswith("bearer "):
-        token = authorization.split(" ", 1)[1].strip()
+    token = bearer_token(authorization)
+    if token:
+        await db.user_sessions.delete_one({"token_hash": hash_token(token)})
         await db.user_sessions.delete_one({"session_token": token})
     return {"ok": True}
 
@@ -533,6 +584,88 @@ async def delete_question(question_id: str, user: dict = Depends(get_current_use
 
 
 # ---------- Attachments ----------
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+_OFFICE = {
+    "docx": ("word/", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    "xlsx": ("xl/", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    "pptx": ("ppt/", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+}
+_TEXT = {"txt": "text/plain", "md": "text/markdown", "csv": "text/csv"}
+# Types a browser may render in place; anything else is always sent as a download.
+_INLINE = {"image/jpeg", "image/png", "image/gif", "image/webp", "video/mp4", "video/quicktime", "video/webm", "application/pdf"}
+_UNSAFE_NAME = re.compile(r"[^A-Za-z0-9 ._()\-]+")
+
+
+def detect_type(data: bytes, filename: str) -> Optional[tuple[str, str]]:
+    """(mime, ext) from the file's content. The uploader's Content-Type and extension are never trusted."""
+    h = data[:32]
+    if h.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", "jpg"
+    if h.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", "png"
+    if h[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif", "gif"
+    if h[:4] == b"RIFF" and h[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    if h[4:8] == b"ftyp":
+        brand = h[8:12]
+        if brand in (b"heic", b"heix", b"mif1", b"msf1", b"heim", b"heis"):
+            return "image/heic", "heic"
+        return ("video/quicktime", "mov") if brand == b"qt  " else ("video/mp4", "mp4")
+    if h.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm", "webm"
+    if h.startswith(b"%PDF-"):
+        return "application/pdf", "pdf"
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if h.startswith(b"PK\x03\x04") and ext in _OFFICE:
+        prefix, mime = _OFFICE[ext]
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                names = z.namelist()
+                if len(names) > 5000 or "[Content_Types].xml" not in names or not any(n.startswith(prefix) for n in names):
+                    return None
+        except zipfile.BadZipFile:
+            return None
+        return mime, ext
+    if ext in _TEXT:
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        return _TEXT[ext], ext
+    return None
+
+
+def safe_filename(name: str, ext: str) -> str:
+    name = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    stem = _UNSAFE_NAME.sub("_", stem).strip(" ._-")[:120] or "file"
+    return f"{stem}.{ext}"
+
+
+_upload_hits: dict[str, deque] = {}
+
+
+def upload_allowed(user_id: str, limit: int = 60, window_s: float = 300) -> bool:
+    now = time.monotonic()
+    q = _upload_hits.setdefault(user_id, deque())
+    while q and now - q[0] > window_s:
+        q.popleft()
+    if len(q) >= limit:
+        return False
+    q.append(now)
+    return True
+
+
+async def read_capped(file: UploadFile, cap: int) -> bytes:
+    buf = bytearray()
+    while chunk := await file.read(1024 * 1024):
+        buf += chunk
+        if len(buf) > cap:
+            raise HTTPException(status_code=413, detail="file_too_large")
+    return bytes(buf)
+
+
 @api_router.post("/attachments/upload")
 async def upload_attachment(
     file: UploadFile = File(...),
@@ -544,25 +677,32 @@ async def upload_attachment(
     )
     if not rnd:
         raise HTTPException(status_code=404, detail="round_not_found")
+    if not upload_allowed(user["user_id"]):
+        raise HTTPException(status_code=429, detail="too_many_requests")
 
-    data = await file.read()
-    ext = (file.filename or "file").split(".")[-1] if "." in (file.filename or "") else "bin"
+    data = await read_capped(file, MAX_UPLOAD_BYTES)
+    if not data:
+        raise HTTPException(status_code=422, detail="empty_file")
+    detected = detect_type(data, file.filename or "")
+    if detected is None:
+        raise HTTPException(status_code=415, detail="unsupported_file_type")
+    content_type, ext = detected
     att_id = new_id("att")
+    # Built only from server-generated ids and the detected extension, never from the uploaded file name.
     storage_path = f"{APP_NAME}/uploads/{user['user_id']}/{att_id}.{ext}"
-    content_type = file.content_type or "application/octet-stream"
 
     try:
         result = await run_in_threadpool(put_object, storage_path, data, content_type)
-    except Exception as exc:
+    except Exception:
         logging.getLogger(__name__).exception("upload failed")
-        raise HTTPException(status_code=500, detail=f"upload_failed: {exc}")
+        raise HTTPException(status_code=500, detail="upload_failed")
 
     doc = {
         "attachment_id": att_id,
         "user_id": user["user_id"],
         "application_id": rnd["application_id"],
         "round_id": round_id,
-        "file_name": file.filename or f"{att_id}.{ext}",
+        "file_name": safe_filename(file.filename or "", ext),
         "file_type": content_type,
         "storage_path": result["path"],
         "size": result.get("size", len(data)),
@@ -587,29 +727,29 @@ async def download_attachment(
     token: Optional[str] = None,
     authorization: Optional[str] = Header(None),
 ):
-    # Allow token via query (for web <img> tags) or Authorization header
-    bearer = None
-    if authorization and authorization.lower().startswith("bearer "):
-        bearer = authorization.split(" ", 1)[1].strip()
-    bearer = bearer or token
-    if not bearer:
-        raise HTTPException(status_code=401, detail="missing_token")
-    session = await db.user_sessions.find_one({"session_token": bearer}, {"_id": 0})
-    if not session:
-        raise HTTPException(status_code=401, detail="invalid_token")
-    exp = session.get("expires_at")
-    if exp and exp.tzinfo is None:
-        exp = exp.replace(tzinfo=timezone.utc)
-    if exp and exp < utcnow():
-        raise HTTPException(status_code=401, detail="expired_token")
-
+    # Token via query is still accepted because the published app uses it for <img> tags and downloads.
+    session = await find_session(bearer_token(authorization) or token)
     doc = await db.attachments.find_one(
         {"attachment_id": attachment_id, "user_id": session["user_id"]}, {"_id": 0}
     )
     if not doc:
         raise HTTPException(status_code=404, detail="not_found")
-    content, content_type = await run_in_threadpool(get_object, doc["storage_path"])
-    return Response(content=content, media_type=content_type)
+    content, _ = await run_in_threadpool(get_object, doc["storage_path"])
+    # The stored type came from the uploader on older files, so only known media types render in place.
+    stored = str(doc.get("file_type") or "").split(";")[0].strip().lower()
+    inline = stored in _INLINE
+    stored_name = doc.get("file_name") or ""
+    ext = re.sub(r"[^A-Za-z0-9]", "", stored_name.rsplit(".", 1)[-1] if "." in stored_name else "")[:10] or "bin"
+    name = safe_filename(stored_name, ext)
+    headers = {
+        "Content-Disposition": f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(name)}",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
+        "Referrer-Policy": "no-referrer",
+    }
+    if stored != "application/pdf":
+        headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox"
+    return Response(content=content, media_type=stored if inline else "application/octet-stream", headers=headers)
 
 
 @api_router.delete("/attachments/{attachment_id}")
@@ -684,11 +824,12 @@ app.include_router(api_router)
 
 from exports import build_exports_router  # noqa: E402
 
-app.include_router(build_exports_router(db, get_object))
+app.include_router(build_exports_router(db, get_object, find_session))
 
 app.add_middleware(
     CORSMiddleware,
-    allow_credentials=True,
+    # Auth is a bearer header, never a cookie, so cross-origin requests don't need credentials.
+    allow_credentials=False,
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
@@ -699,19 +840,3 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-
-@app.on_event("startup")
-async def _startup():
-    app.state.index_task = asyncio.create_task(ensure_indexes())
-    try:
-        await run_in_threadpool(init_storage)
-    except Exception as exc:
-        logger.error("storage init on startup: %s", exc)
-
-
-@app.on_event("shutdown")
-async def _shutdown():
-    app.state.index_task.cancel()
-    with suppress(asyncio.CancelledError):
-        await app.state.index_task
-    client.close()

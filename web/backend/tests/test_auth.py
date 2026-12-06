@@ -100,4 +100,4 @@ async def test_untrusted_host_rejected(anon):
 
 async def test_auth_config(anon):
     r = await anon.get("/api/auth/config")
-    assert r.json() == {"google_enabled": False, "registration_enabled": True}
+    assert r.json() == {"google_enabled": False, "registration_enabled": True, "pro_price_inr": 99}

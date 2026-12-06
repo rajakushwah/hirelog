@@ -80,3 +80,5 @@ memory/test_credentials.md
 
 # Mobile development
 android-sdk/
+# Agent test reports: they record session tokens and internal preview URLs
+test_reports/

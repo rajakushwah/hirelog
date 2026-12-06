@@ -103,9 +103,38 @@ export type DashboardStats = {
   applications_by_month: { month: string; count: number }[];
   rounds_by_company: { company: string; count: number }[];
   upcoming_rounds: Round[];
+  analytics_locked: boolean;
 };
 
-export type AuthConfig = { google_enabled: boolean; registration_enabled: boolean };
+export type Plan = "free" | "pro";
+
+export type PlanLimits = {
+  max_applications: number | null;
+  max_file_bytes: number;
+  storage_bytes: number;
+  exports: boolean;
+  analytics: boolean;
+  mobile_app: boolean;
+};
+
+export type Billing = {
+  plan: Plan;
+  price_inr: number;
+  billing_enabled: boolean;
+  limits: PlanLimits;
+  free_limits: PlanLimits;
+  pro_limits: PlanLimits;
+  usage: { applications: number; storage_bytes: number };
+  subscription: {
+    status: string;
+    paid_until?: string | null;
+    cancel_at_period_end: boolean;
+    comp_reason: string;
+    comp_until?: string | null;
+  };
+};
+
+export type AuthConfig = { google_enabled: boolean; registration_enabled: boolean; pro_price_inr: number };
 
 export type AndroidInfo = {
   available: boolean;
@@ -176,6 +205,11 @@ export type AdminOverview = {
   downloaders: number;
   pending_access: number;
   unread_messages: number;
+  pro_users: number;
+  paying_users: number;
+  mrr_inr: number;
+  revenue_window_inr: number;
+  revenue_total_inr: number;
   series: AdminDayPoint[];
 };
 
@@ -190,6 +224,7 @@ export type AdminUser = {
   disabled_at?: string | null;
   has_password: boolean;
   google_linked: boolean;
+  mfa_enabled: boolean;
   applications: number;
   rounds: number;
   questions: number;
@@ -197,9 +232,21 @@ export type AdminUser = {
   storage_bytes: number;
   apk_downloads: number;
   last_download_at?: string | null;
+  plan: Plan;
+  plan_source: string;
 };
 
-export type AdminUserDetail = AdminUser & { offers: number; active_sessions: number; active_days_30: number; app_access: AppAccessStatus };
+export type AdminUserDetail = AdminUser & {
+  offers: number;
+  active_sessions: number;
+  active_days_30: number;
+  app_access: AppAccessStatus;
+  subscription_status: string;
+  paid_until?: string | null;
+  cancel_at_period_end: boolean;
+  comp_until?: string | null;
+  payments_inr: number;
+};
 
 export type AdminUserPage = { items: AdminUser[]; total: number };
 

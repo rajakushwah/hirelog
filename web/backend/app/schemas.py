@@ -138,6 +138,7 @@ class UserOut(Out):
 class AuthConfigOut(BaseModel):
     google_enabled: bool
     registration_enabled: bool
+    pro_price_inr: int
 
 
 # ---------- Applications ----------

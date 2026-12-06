@@ -6,23 +6,16 @@ from sqlalchemy import select
 
 from app.config import get_settings
 from app.db import get_sessionmaker
-from app.models import AdminAuditLog, User
+from app.models import AdminAuditLog
 
-from .conftest import make_client, signup
-
-
-async def _make_admin(email: str) -> None:
-    async with get_sessionmaker()() as db:
-        user = await db.scalar(select(User).where(User.email == email))
-        user.is_admin = True
-        await db.commit()
+from .conftest import make_admin, make_client, signup
 
 
 @pytest.fixture
 async def admin():
     async with make_client() as c:
         me = await signup(c, "Admin")
-        await _make_admin(me["email"])
+        await make_admin(c, me["email"])
         c.me = me
         yield c
 

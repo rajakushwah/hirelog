@@ -71,21 +71,21 @@ async def test_android_download(client):
     APK.unlink()
 
 
-async def test_access_request_flow(client):
+async def test_access_request_flow(free):
     data = _write({"AndroidManifest.xml": b"m"})
-    assert (await client.get("/api/downloads/access")).json()["status"] == "none"
-    r = await client.get("/api/downloads/android")
+    assert (await free.get("/api/downloads/access")).json()["status"] == "none"
+    r = await free.get("/api/downloads/android")
     assert r.status_code == 403 and r.json()["detail"] == "app_access_required"
-    assert (await client.get("/api/downloads/android/HireLog-1.0.0-beta.apk")).status_code == 403
+    assert (await free.get("/api/downloads/android/HireLog-1.0.0-beta.apk")).status_code == 403
 
-    r = await client.post("/api/downloads/access", json={"note": "Android 14 tester"})
+    r = await free.post("/api/downloads/access", json={"note": "Android 14 tester"})
     assert r.status_code == 200 and r.json()["status"] == "pending" and r.json()["note"] == "Android 14 tester"
-    assert (await client.get("/api/downloads/android")).status_code == 403
-    assert (await client.post("/api/downloads/access", json={"note": "x" * 501})).status_code == 422
-    assert (await client.post("/api/downloads/access", json={"status": "approved"})).status_code == 422
+    assert (await free.get("/api/downloads/android")).status_code == 403
+    assert (await free.post("/api/downloads/access", json={"note": "x" * 501})).status_code == 422
+    assert (await free.post("/api/downloads/access", json={"status": "approved"})).status_code == 422
 
-    await _approve(client)
-    url = (await client.get("/api/downloads/android")).json()["url"]
-    assert (await client.get(url)).content == data
+    await _approve(free)
+    url = (await free.get("/api/downloads/android")).json()["url"]
+    assert (await free.get(url)).content == data
     APK.unlink()
 

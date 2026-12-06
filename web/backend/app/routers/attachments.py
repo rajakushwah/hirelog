@@ -11,6 +11,7 @@ from ..config import get_settings
 from ..deps import DB, CurrentUser
 from ..filetypes import detect, safe_filename, sanitize_image
 from ..models import Attachment, new_id
+from ..plans import limits_of, storage_used
 from ..schemas import AttachmentOut, Deleted
 from ..security import limiter
 from ..storage import get_storage
@@ -46,9 +47,14 @@ async def upload_attachment(
     if count >= MAX_PER_ROUND:
         raise HTTPException(status_code=409, detail="too_many_attachments")
 
+    limits = await limits_of(db, user)
     data = await _read_capped(file, get_settings().max_upload_bytes)
+    if len(data) > limits.max_file_bytes:
+        raise HTTPException(status_code=413, detail="plan_file_limit")
     if not data:
         raise HTTPException(status_code=422, detail="empty_file")
+    if await storage_used(db, user.user_id) + len(data) > limits.storage_bytes:
+        raise HTTPException(status_code=402, detail="storage_limit")
     det = detect(data, file.filename or "")
     if det is None:
         raise HTTPException(status_code=415, detail="unsupported_file_type")

@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import requests
 from dotenv import load_dotenv
+
+from conftest import seed_session, token_hash
 from openpyxl import load_workbook
 from pymongo import MongoClient
 from pypdf import PdfReader
@@ -15,7 +17,7 @@ load_dotenv("/app/frontend/.env")
 load_dotenv("/app/backend/.env")
 BASE_URL = os.environ.get("EXPO_PUBLIC_BACKEND_URL").rstrip("/")
 API = f"{BASE_URL}/api"
-TOKEN = "test_session_token_123"
+TOKEN = os.environ["HIRELOG_TEST_TOKEN"]  # random per run, seeded by conftest.py
 H = {"Authorization": f"Bearer {TOKEN}"}
 OFFER_APP = "app_bcb08632c3dc"
 PNG = bytes.fromhex(
@@ -38,14 +40,14 @@ def second_user(mongo):
     tok = f"TEST_tok_{uuid.uuid4().hex}"
     now = datetime.now(timezone.utc)
     mongo.users.insert_one({"user_id": uid, "email": f"{uid}@example.com", "name": "TEST Other", "created_at": now})
-    mongo.user_sessions.insert_one({"session_token": tok, "user_id": uid, "created_at": now, "expires_at": now + timedelta(days=1)})
+    seed_session(mongo, uid, tok)
     hdr = {"Authorization": f"Bearer {tok}"}
     r = requests.post(f"{API}/applications", headers=hdr, json={"company_name": "TEST_OtherCo", "job_role": "TEST_Role"})
     app_id = r.json()["application_id"]
     yield {"h": hdr, "app_id": app_id, "tok": tok}
     requests.delete(f"{API}/applications/{app_id}", headers=hdr)
     mongo.users.delete_one({"user_id": uid})
-    mongo.user_sessions.delete_one({"session_token": tok})
+    mongo.user_sessions.delete_one({"token_hash": token_hash(tok)})
 
 
 @pytest.fixture(scope="module")

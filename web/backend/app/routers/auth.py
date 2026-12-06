@@ -15,9 +15,11 @@ from sqlalchemy import delete, func, select
 from ..config import get_settings
 from ..deps import DB, CurrentSession, CurrentUser, clear_session_cookies, client_ip, start_session
 from ..models import User, UserSession
+from ..notifications import notify_admins
 from ..schemas import AuthConfigOut, DeleteAccountIn, LoginIn, RegisterIn, UserOut
 from ..security import hash_password, limiter, needs_rehash, tokens_equal, verify_password
 from ..storage import get_storage
+from .billing import cancel_before_delete
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -37,7 +39,7 @@ def _throttle(key: str, limit: int, window_s: float) -> None:
 @router.get("/config", response_model=AuthConfigOut)
 async def auth_config() -> AuthConfigOut:
     s = get_settings()
-    return AuthConfigOut(google_enabled=s.google_enabled, registration_enabled=s.allow_registration)
+    return AuthConfigOut(google_enabled=s.google_enabled, registration_enabled=s.allow_registration, pro_price_inr=s.pro_price_inr)
 
 
 @router.post("/register", response_model=UserOut, status_code=201)
@@ -53,6 +55,7 @@ async def register(payload: RegisterIn, request: Request, response: Response, db
     user = User(email=email, name=payload.name, password_hash=await run_in_threadpool(hash_password, payload.password))
     db.add(user)
     await db.flush()
+    await notify_admins(db, "signup", "New sign-up", f"{user.name} ({user.email})", f"/admin/users/{user.user_id}")
     await start_session(db, response, request, user)
     log.info("auth.register user=%s", user.user_id)
     return user
@@ -105,6 +108,7 @@ async def logout_all(sess: CurrentSession, response: Response, db: DB) -> Respon
 @router.delete("/me", status_code=204)
 async def delete_account(payload: DeleteAccountIn, user: CurrentUser, response: Response, db: DB) -> Response:
     uid = user.user_id
+    await cancel_before_delete(db, uid)
     await db.delete(user)
     await db.commit()
     get_storage().delete_prefix(uid)
@@ -199,6 +203,15 @@ async def google_callback(
                 return _login_error("registration_disabled")
             user = User(email=email, name=str(claims.get("name") or email)[:200])
             db.add(user)
+            await db.flush()
+            await notify_admins(db, "signup", "New sign-up with Google", f"{user.name} ({user.email})",
+                                f"/admin/users/{user.user_id}")
+        elif user.password_hash:
+            # Google has just proved this person owns the email; whoever set the password may not have
+            # (sign-up doesn't verify email). Drop the password and its sessions so a squatter loses access.
+            user.password_hash = None
+            await db.execute(delete(UserSession).where(UserSession.user_id == user.user_id))
+            log.info("auth.google_link_cleared_password user=%s", user.user_id)
         user.google_sub = sub
     if user.is_disabled:
         return _login_error("account_disabled")

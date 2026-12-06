@@ -3,7 +3,9 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Buildings, MagnifyingGlass, Plus } from "@phosphor-icons/react";
 import { api } from "../api";
+import { useBilling } from "../billing";
 import { APPLICATION_STATUSES } from "../constants";
+import { UpgradeCard } from "../components/Pro";
 import { ChipRow, EmptyState, ErrorNote, Spinner, StatusBadge } from "../components/ui";
 import type { Application } from "../types";
 import { formatDate } from "../util";
@@ -26,6 +28,10 @@ export function Applications() {
       api<Application[]>(`/applications?${new URLSearchParams({ status: filter, q: query, sort }).toString()}`),
     placeholderData: keepPreviousData,
   });
+
+  const { data: billing } = useBilling();
+  const cap = billing?.limits.max_applications ?? null;
+  const atLimit = cap !== null && (billing?.usage.applications ?? 0) >= cap;
 
   const changeFilter = (f: Filter) => {
     setFilter(f);
@@ -53,6 +59,13 @@ export function Applications() {
         </select>
       </div>
       <ChipRow options={FILTERS} value={filter} onChange={changeFilter} label="Filter by status" />
+      {atLimit ? (
+        <UpgradeCard
+          compact
+          title={`You've used all ${cap} applications on the Free plan`}
+          text="Your existing applications stay as they are. Upgrade to Pro to add more."
+        />
+      ) : null}
 
       {isLoading ? (
         <Spinner />

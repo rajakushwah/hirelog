@@ -13,6 +13,7 @@ from .security import hash_token, new_token, tokens_equal
 CSRF_HEADER = "X-CSRF-Token"
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _TOUCH_EVERY = timedelta(minutes=5)
+MFA_RECENT = timedelta(minutes=10)
 
 DB = Annotated[AsyncSession, Depends(get_db)]
 
@@ -27,6 +28,12 @@ def csrf_cookie_name() -> str:
 
 
 def client_ip(request: Request) -> str:
+    # The left of X-Forwarded-For is whatever the client sent; only entries added by our own proxies count.
+    hops = get_settings().trusted_proxy_hops
+    if hops > 0:
+        chain = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
+        if chain:
+            return chain[-min(hops, len(chain))]
     return request.client.host if request.client else "unknown"
 
 
@@ -113,13 +120,28 @@ async def get_current_user(sess: Annotated[UserSession, Depends(get_current_sess
     return sess.user
 
 
-async def get_current_admin(user: Annotated[User, Depends(get_current_user)]) -> User:
+async def get_current_admin(sess: Annotated[UserSession, Depends(get_current_session)]) -> User:
+    user = sess.user
     # 404, not 403: the admin API doesn't reveal that it exists to non-admins.
     if not user.is_admin:
         raise HTTPException(status_code=404, detail="not_found")
+    if not user.mfa_enabled:
+        raise HTTPException(status_code=403, detail="mfa_setup_required")
+    if sess.mfa_at is None:
+        raise HTTPException(status_code=403, detail="mfa_required")
+    return user
+
+
+async def get_recent_admin(
+    user: Annotated[User, Depends(get_current_admin)], sess: Annotated[UserSession, Depends(get_current_session)]
+) -> User:
+    """For actions that are hard to undo: the authenticator code must have been entered in the last few minutes."""
+    if sess.mfa_at is None or utcnow() - sess.mfa_at > MFA_RECENT:
+        raise HTTPException(status_code=403, detail="mfa_reauth_required")
     return user
 
 
 CurrentSession = Annotated[UserSession, Depends(get_current_session)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 CurrentAdmin = Annotated[User, Depends(get_current_admin)]
+RecentAdmin = Annotated[User, Depends(get_recent_admin)]

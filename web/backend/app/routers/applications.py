@@ -1,11 +1,12 @@
 from datetime import date
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import delete, or_, select
 
 from ..deps import DB, CurrentUser
 from ..models import Application, utcnow
+from ..plans import application_count, limits_of
 from ..schemas import OFFER_STATUSES, ApplicationIn, ApplicationOut, Deleted
 from ..storage import get_storage
 from .common import attachment_keys, like_pattern, owned_application
@@ -45,6 +46,9 @@ async def list_applications(
 
 @router.post("", response_model=ApplicationOut, status_code=201)
 async def create_application(payload: ApplicationIn, user: CurrentUser, db: DB) -> Application:
+    cap = (await limits_of(db, user)).max_applications
+    if cap is not None and await application_count(db, user.user_id) >= cap:
+        raise HTTPException(status_code=402, detail="application_limit")
     data = payload.model_dump()
     data["applied_date"] = data["applied_date"] or date.today()
     app = Application(**data, user_id=user.user_id)

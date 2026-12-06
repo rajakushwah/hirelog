@@ -14,6 +14,8 @@ from pydantic import BaseModel, Field
 from ..config import get_settings
 from ..deps import DB, CurrentUser
 from ..models import AppAccess, DownloadEvent, User, utcnow
+from ..notifications import notify_admins
+from ..plans import limits_of
 from ..schemas import In
 from ..security import limiter
 
@@ -46,7 +48,8 @@ class AccessRequestIn(In):
 
 async def access_status(db, user: User) -> tuple[str, Optional[AppAccess]]:
     row = await db.get(AppAccess, user.user_id)
-    if user.is_admin:
+    # Pro includes the app; an admin can still approve individual Free users by hand.
+    if (await limits_of(db, user)).mobile_app:
         return "approved", row
     return (row.status if row else "none"), row
 
@@ -99,6 +102,8 @@ def _file_name(version: str) -> str:
 
 async def _count_download(db, user, version: str) -> None:
     db.add(DownloadEvent(user_id=user.user_id, platform="android", version=version[:40]))
+    await notify_admins(db, "apk_download", "Android app downloaded", f"{user.name} ({user.email}) · version {version}",
+                        f"/admin/users/{user.user_id}", merged_title=lambda n: f"{n} Android app downloads")
     await db.commit()
 
 
@@ -121,6 +126,8 @@ async def request_access(payload: AccessRequestIn, user: CurrentUser, db: DB) ->
         db.add(row)
     row.status, row.note, row.requested_at = "pending", payload.note.strip(), utcnow()
     row.decided_at, row.decided_by = None, ""
+    await notify_admins(db, "access_request", "Android app access requested", f"{user.name} ({user.email})",
+                        "/admin/app-access", merged_title=lambda n: f"{n} Android app access requests")
     await db.commit()
     log.info("app_access.requested user=%s", user.user_id)
     return await get_access(user, db)

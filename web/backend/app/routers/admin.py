@@ -5,12 +5,12 @@ from datetime import date, datetime, timedelta
 from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import delete, distinct, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import get_settings
-from ..deps import DB, CurrentAdmin
+from ..deps import DB, CurrentAdmin, RecentAdmin
 from ..models import (
     AdminAuditLog,
     AppAccess,
@@ -19,14 +19,19 @@ from ..models import (
     ContactMessage,
     DownloadEvent,
     InterviewRound,
+    Payment,
     Question,
+    Subscription,
     User,
     UserActivityDay,
     UserSession,
     utcnow,
 )
+from ..notifications import drop_admin_notifications, notify_admins, notify_user
+from ..plans import is_pro
 from ..schemas import OFFER_STATUSES, In
 from ..storage import get_storage
+from .billing import cancel_before_delete
 from .common import like_pattern
 
 log = logging.getLogger("hirelog.admin")
@@ -73,6 +78,11 @@ class OverviewOut(BaseModel):
     downloaders: int
     pending_access: int
     unread_messages: int
+    pro_users: int
+    paying_users: int
+    mrr_inr: int
+    revenue_window_inr: float
+    revenue_total_inr: float
     series: list[DayPoint]
 
 
@@ -87,6 +97,7 @@ class AdminUserOut(BaseModel):
     disabled_at: Optional[datetime] = None
     has_password: bool
     google_linked: bool
+    mfa_enabled: bool = False
     applications: int = 0
     rounds: int = 0
     questions: int = 0
@@ -94,6 +105,8 @@ class AdminUserOut(BaseModel):
     storage_bytes: int = 0
     apk_downloads: int = 0
     last_download_at: Optional[datetime] = None
+    plan: str = "free"
+    plan_source: str = ""
 
 
 class AccessRequestOut(BaseModel):
@@ -114,6 +127,11 @@ class BadgesOut(BaseModel):
 
 class AdminUserDetailOut(AdminUserOut):
     app_access: str = "none"
+    subscription_status: str = "none"
+    paid_until: Optional[datetime] = None
+    cancel_at_period_end: bool = False
+    comp_until: Optional[datetime] = None
+    payments_inr: float = 0
     offers: int = 0
     active_sessions: int = 0
     active_days_30: int = 0
@@ -152,6 +170,10 @@ class ReadIn(In):
     read: bool = True
 
 
+class GrantProIn(In):
+    days: Optional[int] = Field(None, ge=1, le=3650)
+
+
 # ---------- Helpers ----------
 def _day(col):
     """UTC calendar day of a timestamp column, on SQLite and Postgres."""
@@ -172,6 +194,14 @@ async def _count(db: AsyncSession, model, *where) -> int:
     return int(await db.scalar(select(func.count()).select_from(model).where(*where)) or 0)
 
 
+async def _revenue(db: AsyncSession, *where) -> float:
+    paise = await db.scalar(select(func.coalesce(func.sum(Payment.amount), 0)).where(Payment.currency == "INR", *where))
+    return int(paise or 0) / 100
+
+
+_SECURITY_ACTIONS = {"grant_admin": "Admin access granted", "revoke_admin": "Admin access removed"}
+
+
 async def _audit(db: AsyncSession, admin: User, action: str, target: Optional[User] = None, detail: str = "") -> None:
     db.add(AdminAuditLog(
         admin_id=admin.user_id, admin_email=admin.email, action=action,
@@ -179,6 +209,8 @@ async def _audit(db: AsyncSession, admin: User, action: str, target: Optional[Us
         detail=detail[:500],
     ))
     log.info("admin.%s admin=%s target=%s", action, admin.user_id, target.user_id if target else "-")
+    if action in _SECURITY_ACTIONS and target is not None:
+        await notify_admins(db, "security", _SECURITY_ACTIONS[action], f"{target.email}, by {admin.email}", "/admin/audit")
 
 
 async def _target(db: AsyncSession, admin: User, user_id: str, *, allow_self: bool = False) -> User:
@@ -205,6 +237,21 @@ def _counts_subqueries():
     return apps, rounds, qs, atts, dls
 
 
+def _pro_user_ids(now: datetime):
+    return select(Subscription.user_id).where(or_(
+        (Subscription.comp_reason != "") & (Subscription.comp_until.is_(None) | (Subscription.comp_until > now)),
+        Subscription.paid_until > now,
+    ))
+
+
+def _plan(user: User, sub: Optional[Subscription], now: datetime) -> tuple[str, str]:
+    if user.is_admin:
+        return "pro", "staff"
+    if is_pro(sub, now):
+        return "pro", sub.comp_reason or "paid"
+    return "free", ""
+
+
 def _user_query():
     apps, rounds, qs, atts, dls = _counts_subqueries()
     stmt = (
@@ -212,23 +259,26 @@ def _user_query():
             User,
             func.coalesce(apps.c.n, 0), func.coalesce(rounds.c.n, 0), func.coalesce(qs.c.n, 0),
             func.coalesce(atts.c.n, 0), func.coalesce(atts.c.bytes, 0), func.coalesce(dls.c.n, 0), dls.c.last,
+            Subscription,
         )
         .outerjoin(apps, apps.c.uid == User.user_id)
         .outerjoin(rounds, rounds.c.uid == User.user_id)
         .outerjoin(qs, qs.c.uid == User.user_id)
         .outerjoin(atts, atts.c.uid == User.user_id)
         .outerjoin(dls, dls.c.uid == User.user_id)
+        .outerjoin(Subscription, Subscription.user_id == User.user_id)
     )
     return stmt, dls
 
 
 def _user_out(row, cls=AdminUserOut, **extra):
-    u, a, r, q, at, b, dn, dl = row
+    u, a, r, q, at, b, dn, dl, sub = row
+    plan, source = _plan(u, sub, utcnow())
     return cls(
         user_id=u.user_id, name=u.name, email=u.email, created_at=u.created_at, last_login_at=u.last_login_at,
         last_active_at=u.last_active_at, is_admin=u.is_admin, disabled_at=u.disabled_at, has_password=u.has_password,
-        google_linked=u.google_sub is not None, applications=a, rounds=r, questions=q, attachments=at,
-        storage_bytes=int(b or 0), apk_downloads=dn, last_download_at=dl, **extra,
+        google_linked=u.google_sub is not None, mfa_enabled=u.mfa_enabled, applications=a, rounds=r, questions=q, attachments=at,
+        storage_bytes=int(b or 0), apk_downloads=dn, last_download_at=dl, plan=plan, plan_source=source, **extra,
     )
 
 
@@ -270,6 +320,9 @@ async def overview(admin: CurrentAdmin, db: DB, days: int = Query(30, ge=7, le=3
         ))
 
     status_dist = [Count(label=s or "Unknown", count=n) for s, n in status_rows]
+    paid = (Subscription.razorpay_subscription_id.is_not(None), Subscription.paid_until > now)
+    paying = await _count(db, Subscription, *paid)
+    renewing = await _count(db, Subscription, *paid, Subscription.cancel_at_period_end.is_(False))
     return OverviewOut(
         days=days,
         users_total=await _count(db, User),
@@ -293,6 +346,11 @@ async def overview(admin: CurrentAdmin, db: DB, days: int = Query(30, ge=7, le=3
         downloaders=int(await db.scalar(select(func.count(distinct(DownloadEvent.user_id)))) or 0),
         pending_access=await _count(db, AppAccess, AppAccess.status == "pending"),
         unread_messages=await _count(db, ContactMessage, ContactMessage.read_at.is_(None)),
+        pro_users=await _count(db, User, or_(User.is_admin.is_(True), User.user_id.in_(_pro_user_ids(now)))),
+        paying_users=paying,
+        mrr_inr=renewing * get_settings().pro_price_inr,
+        revenue_window_inr=await _revenue(db, Payment.created_at >= start),
+        revenue_total_inr=await _revenue(db),
         series=series,
     )
 
@@ -311,7 +369,7 @@ async def list_users(
     admin: CurrentAdmin,
     db: DB,
     q: str = Query("", max_length=200),
-    filter: Literal["all", "active", "inactive", "disabled", "admins", "downloaded"] = "all",
+    filter: Literal["all", "active", "inactive", "disabled", "admins", "downloaded", "pro", "free"] = "all",
     sort: Literal["created_desc", "created_asc", "active_desc", "download_desc", "name"] = "created_desc",
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
@@ -331,6 +389,10 @@ async def list_users(
         where.append(User.is_admin.is_(True))
     elif filter == "downloaded":
         where.append(User.user_id.in_(select(DownloadEvent.user_id).where(DownloadEvent.user_id.is_not(None))))
+    elif filter == "pro":
+        where.append(or_(User.is_admin.is_(True), User.user_id.in_(_pro_user_ids(utcnow()))))
+    elif filter == "free":
+        where.append(User.is_admin.is_(False) & User.user_id.not_in(_pro_user_ids(utcnow())))
 
     order = {
         "created_desc": [User.created_at.desc()],
@@ -352,6 +414,7 @@ async def user_detail(user_id: str, admin: CurrentAdmin, db: DB) -> AdminUserDet
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "not_found")
     now = utcnow()
+    sub = row[-1]
     return _user_out(
         row, AdminUserDetailOut,
         offers=await _count(db, Application, Application.user_id == user_id, Application.application_status.in_(OFFER_STATUSES)),
@@ -359,7 +422,41 @@ async def user_detail(user_id: str, admin: CurrentAdmin, db: DB) -> AdminUserDet
         active_days_30=await _count(db, UserActivityDay, UserActivityDay.user_id == user_id,
                                     UserActivityDay.day >= now.date() - timedelta(days=29)),
         app_access="approved" if row[0].is_admin else (await db.scalar(select(AppAccess.status).where(AppAccess.user_id == user_id)) or "none"),
+        subscription_status=sub.status if sub else "none",
+        paid_until=sub.paid_until if sub else None,
+        cancel_at_period_end=sub.cancel_at_period_end if sub else False,
+        comp_until=sub.comp_until if sub else None,
+        payments_inr=await _revenue(db, Payment.user_id == user_id),
     )
+
+
+@router.post("/users/{user_id}/pro", status_code=204)
+async def grant_pro(user_id: str, body: GrantProIn, admin: CurrentAdmin, db: DB) -> Response:
+    user = await _target(db, admin, user_id)
+    sub = await db.get(Subscription, user.user_id)
+    if sub is None:
+        sub = Subscription(user_id=user.user_id)
+        db.add(sub)
+    sub.comp_reason = "admin"
+    sub.comp_until = utcnow() + timedelta(days=body.days) if body.days else None
+    await _audit(db, admin, "grant_pro", user, f"{body.days} days" if body.days else "no end date")
+    await notify_user(db, user.user_id, "billing", "You've been given Pro",
+                      f"Pro is free for you for {body.days} days." if body.days else "Pro is free for you, with no end date.", "/pro")
+    await db.commit()
+    return Response(status_code=204)
+
+
+@router.delete("/users/{user_id}/pro", status_code=204)
+async def revoke_pro(user_id: str, admin: CurrentAdmin, db: DB) -> Response:
+    """Removes a complimentary Pro grant. A paid Razorpay subscription is unaffected."""
+    user = await _target(db, admin, user_id)
+    sub = await db.get(Subscription, user.user_id)
+    if sub is not None and sub.comp_reason:
+        await _audit(db, admin, "revoke_pro", user, sub.comp_reason)
+        sub.comp_reason = ""
+        sub.comp_until = None
+        await db.commit()
+    return Response(status_code=204)
 
 
 @router.post("/users/{user_id}/disable", status_code=204)
@@ -395,7 +492,7 @@ async def sign_out_user(user_id: str, admin: CurrentAdmin, db: DB) -> Response:
 
 
 @router.post("/users/{user_id}/admin", status_code=204)
-async def grant_admin(user_id: str, admin: CurrentAdmin, db: DB) -> Response:
+async def grant_admin(user_id: str, admin: RecentAdmin, db: DB) -> Response:
     user = await _target(db, admin, user_id)
     if user.is_disabled:
         raise HTTPException(status.HTTP_409_CONFLICT, "user_disabled")
@@ -407,24 +504,27 @@ async def grant_admin(user_id: str, admin: CurrentAdmin, db: DB) -> Response:
 
 
 @router.delete("/users/{user_id}/admin", status_code=204)
-async def revoke_admin(user_id: str, admin: CurrentAdmin, db: DB) -> Response:
+async def revoke_admin(user_id: str, admin: RecentAdmin, db: DB) -> Response:
     # Self-revocation is refused, so at least one admin (the caller) always remains.
     user = await _target(db, admin, user_id)
     if user.is_admin:
         user.is_admin = False
+        user.totp_secret = user.totp_pending_secret = None
+        await drop_admin_notifications(db, user.user_id)
         await _audit(db, admin, "revoke_admin", user)
         await db.commit()
     return Response(status_code=204)
 
 
 @router.delete("/users/{user_id}", status_code=204)
-async def delete_user(user_id: str, body: DeleteUserIn, admin: CurrentAdmin, db: DB) -> Response:
+async def delete_user(user_id: str, body: DeleteUserIn, admin: RecentAdmin, db: DB) -> Response:
     user = await _target(db, admin, user_id)
     if user.is_admin:
         raise HTTPException(status.HTTP_409_CONFLICT, "remove_admin_first")
     if body.confirm_email.strip().lower() != user.email:
         raise HTTPException(422, "confirmation_mismatch")
     uid = user.user_id
+    await cancel_before_delete(db, uid)
     await _audit(db, admin, "delete_user", user)
     await db.delete(user)
     await db.commit()
@@ -497,6 +597,15 @@ async def _decide(db: AsyncSession, admin: User, user_id: str, decision: str) ->
     row.status, row.decided_at, row.decided_by = decision, utcnow(), admin.email
     action = "approve_app_access" if decision == "approved" else ("revoke_app_access" if previous == "approved" else "reject_app_access")
     await _audit(db, admin, action, user)
+    if decision == "approved":
+        await notify_user(db, user.user_id, "access_decision", "Android app access approved",
+                          "You can now download the HireLog Android app.", "/get-app")
+    elif previous == "approved":
+        await notify_user(db, user.user_id, "access_decision", "Android app access removed",
+                          "You no longer have access to the HireLog Android app.", "/get-app")
+    else:
+        await notify_user(db, user.user_id, "access_decision", "Android app request declined",
+                          "Your request for the Android app wasn't approved this time.", "/get-app")
     await db.commit()
 
 

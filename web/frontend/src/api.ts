@@ -34,6 +34,23 @@ const MESSAGES: Record<string, string> = {
   user_disabled: "Enable this account first.",
   confirmation_mismatch: "The email you typed doesn't match this account.",
   internal_error: "Something went wrong on the server. Please try again.",
+  pro_required: "This is a Pro feature. Upgrade to Pro to use it.",
+  application_limit: "The Free plan includes up to 5 applications. Upgrade to Pro for unlimited applications.",
+  plan_file_limit: "Files on the Free plan can be up to 5 MB. Upgrade to Pro for files up to 25 MB.",
+  storage_limit: "You've used all the attachment storage on your plan. Delete some files or upgrade to Pro.",
+  billing_unavailable: "Payments aren't set up on this server yet.",
+  already_subscribed: "You already have an active Pro subscription.",
+  already_pro: "Your account already has Pro.",
+  no_active_subscription: "There's no active subscription to cancel.",
+  invalid_signature: "We couldn't confirm that payment. If you were charged, it will be applied automatically within a few minutes.",
+  payment_provider_error: "The payment service didn't respond. Please try again.",
+  invalid_code: "That code didn't work. Check your authenticator app and try the newest code.",
+  mfa_required: "Enter the code from your authenticator app to continue.",
+  mfa_setup_required: "Set up two-step sign-in to use the admin portal.",
+  mfa_reauth_required: "For this action, confirm with a fresh code from your authenticator app.",
+  mfa_already_enabled: "Two-step sign-in is already on for this account.",
+  mfa_setup_first: "Start the setup again to get a new QR code.",
+  export_in_progress: "Your previous report is still being built. Try again when it has downloaded.",
 };
 
 function friendlyMessage(status: number, detail: string, fields: Record<string, string>): string {

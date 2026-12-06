@@ -9,11 +9,13 @@ import requests
 from pymongo import MongoClient
 from dotenv import load_dotenv
 
+from conftest import seed_session, token_hash
+
 load_dotenv("/app/backend/.env")
 load_dotenv("/app/frontend/.env")
 BASE_URL = os.environ.get("EXPO_PUBLIC_BACKEND_URL").rstrip("/")
 API = f"{BASE_URL}/api"
-TOKEN = "test_session_token_123"
+TOKEN = os.environ["HIRELOG_TEST_TOKEN"]  # random per run, seeded by conftest.py
 H = {"Authorization": f"Bearer {TOKEN}"}
 
 PNG = bytes.fromhex(
@@ -35,10 +37,10 @@ def second_user(mongo):
     tok = f"TEST_tok_{uuid.uuid4().hex}"
     now = datetime.now(timezone.utc)
     mongo.users.insert_one({"user_id": uid, "email": f"{uid}@example.com", "name": "TEST Other", "created_at": now})
-    mongo.user_sessions.insert_one({"session_token": tok, "user_id": uid, "created_at": now, "expires_at": now + timedelta(days=1)})
+    seed_session(mongo, uid, tok)
     yield {"Authorization": f"Bearer {tok}"}
     mongo.users.delete_one({"user_id": uid})
-    mongo.user_sessions.delete_one({"session_token": tok})
+    mongo.user_sessions.delete_one({"token_hash": token_hash(tok)})
 
 
 @pytest.fixture(scope="module")

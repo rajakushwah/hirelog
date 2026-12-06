@@ -37,6 +37,10 @@ class Settings(BaseSettings):
 
     allow_registration: bool = True
 
+    # Number of reverse proxies in front of the app that append to X-Forwarded-For (1 on Railway).
+    # The client IP used for rate limiting is the entry that many hops from the right; 0 uses the socket peer.
+    trusted_proxy_hops: int = 0
+
     # Optional scheduled off-site backup to an S3-compatible bucket (AWS S3, Cloudflare R2, Backblaze B2, Railway Bucket).
     backup_s3_bucket: str = ""
     backup_s3_endpoint: str = ""
@@ -59,6 +63,14 @@ class Settings(BaseSettings):
     android_min_version: str = "Android 8.0 or later"
     # False while the published APK still uses its own (Emergent) backend; the page then warns users.
     android_shared_account: bool = False
+
+    # Pro subscriptions through Razorpay. Create a monthly plan in the Razorpay dashboard and set its id here.
+    # Keys and the webhook secret come from the environment only. Without them, upgrading is unavailable.
+    razorpay_key_id: str = ""
+    razorpay_key_secret: str = ""
+    razorpay_webhook_secret: str = ""
+    razorpay_plan_id: str = ""
+    pro_price_inr: int = 99
 
     @field_validator("public_origin")
     @classmethod
@@ -97,6 +109,10 @@ class Settings(BaseSettings):
     @property
     def google_enabled(self) -> bool:
         return bool(self.google_client_id and self.google_client_secret)
+
+    @property
+    def billing_enabled(self) -> bool:
+        return bool(self.razorpay_key_id and self.razorpay_key_secret and self.razorpay_webhook_secret and self.razorpay_plan_id)
 
     @property
     def max_upload_bytes(self) -> int:

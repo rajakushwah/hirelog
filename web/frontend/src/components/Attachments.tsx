@@ -132,6 +132,7 @@ export function AttachmentsSection({ roundId }: { roundId: string }) {
     onSuccess: () => {
       setToDelete(null);
       qc.invalidateQueries({ queryKey: key });
+      qc.invalidateQueries({ queryKey: ["billing"] });
     },
   });
 
@@ -150,6 +151,7 @@ export function AttachmentsSection({ roundId }: { roundId: string }) {
     setUploading(null);
     setErrors(failed);
     qc.invalidateQueries({ queryKey: key });
+    qc.invalidateQueries({ queryKey: ["billing"] });
   };
 
   const open = (a: Attachment) => {

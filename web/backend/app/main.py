@@ -16,7 +16,10 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .config import BASE_DIR, get_settings
 from .db import dispose_engine
 from .middleware import BodySizeLimitMiddleware, OriginCheckMiddleware, SecurityHeadersMiddleware
-from .routers import admin, applications, attachments, auth, contact, dashboard, downloads, exports, questions, rounds
+from .notifications import prune_loop
+from .routers import (
+    admin, applications, attachments, auth, billing, contact, dashboard, downloads, exports, mfa, notifications, questions, rounds,
+)
 from .storage import get_storage
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -48,7 +51,9 @@ async def lifespan(app: FastAPI):
         log.info("Off-site backup enabled: every %s h to bucket %s", s.backup_interval_hours, s.backup_s3_bucket)
     elif s.backup_s3_bucket:
         log.warning("HIRELOG_BACKUP_S3_BUCKET is set but credentials are missing (or the database is not SQLite); off-site backup is off.")
+    prune_task = asyncio.create_task(prune_loop())
     yield
+    prune_task.cancel()
     if backup_task:
         backup_task.cancel()
     await dispose_engine()
@@ -89,7 +94,7 @@ def create_app() -> FastAPI:
     async def health() -> dict:
         return {"status": "ok"}
 
-    for r in (auth, applications, rounds, questions, attachments, dashboard, exports, contact, downloads, admin):
+    for r in (auth, mfa, notifications, applications, rounds, questions, attachments, dashboard, exports, contact, downloads, billing, admin):
         api.include_router(r.router)
     app.include_router(api)
 

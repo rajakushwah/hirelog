@@ -9,6 +9,13 @@ CSP = (
     "img-src 'self' data: blob: https://*.googleusercontent.com; media-src 'self' blob:; connect-src 'self'; "
     "font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 )
+# Razorpay Checkout runs its script from checkout.razorpay.com and the payment form in an api.razorpay.com frame.
+CSP_BILLING = (
+    "default-src 'self'; script-src 'self' https://checkout.razorpay.com; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob: https://*.googleusercontent.com https://*.razorpay.com; media-src 'self' blob:; "
+    "connect-src 'self' https://*.razorpay.com; frame-src https://api.razorpay.com https://checkout.razorpay.com; "
+    "font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+)
 _UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}
 
 
@@ -23,12 +30,14 @@ class SecurityHeadersMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
         s = get_settings()
+        payment = b'payment=(self "https://api.razorpay.com")' if s.billing_enabled else b"payment=()"
+        self.csp = (CSP_BILLING if s.billing_enabled else CSP).encode()
         self.base = [
             (b"x-content-type-options", b"nosniff"),
             (b"x-frame-options", b"DENY"),
             (b"referrer-policy", b"no-referrer"),
-            (b"permissions-policy", b"camera=(), microphone=(), geolocation=(), payment=()"),
-            (b"cross-origin-opener-policy", b"same-origin"),
+            (b"permissions-policy", b"camera=(), microphone=(), geolocation=(), " + payment),
+            (b"cross-origin-opener-policy", b"same-origin-allow-popups" if s.billing_enabled else b"same-origin"),
         ]
         if s.secure_cookies:
             self.base.append((b"strict-transport-security", b"max-age=31536000; includeSubDomains"))
@@ -46,7 +55,7 @@ class SecurityHeadersMiddleware:
                     if k not in present:
                         headers.append((k, v))
                 if b"content-security-policy" not in present:
-                    headers.append((b"content-security-policy", CSP.encode()))
+                    headers.append((b"content-security-policy", self.csp))
                 if is_api and b"cache-control" not in present:
                     headers.append((b"cache-control", b"no-store"))
                 message["headers"] = headers

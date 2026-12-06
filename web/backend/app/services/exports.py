@@ -226,9 +226,15 @@ def _render(story: list) -> bytes:
     return buf.getvalue()
 
 
-def build_pdf(user: dict, apps: list, rounds: list, questions: list, attachments: list, fetch, single: bool = False) -> bytes:
+# Upper bound on attachment bytes pulled into one report, so a large library can't exhaust the server's memory.
+MAX_EMBED_BYTES = 150 * 1024 * 1024
+
+
+def build_pdf(user: dict, apps: list, rounds: list, questions: list, attachments: list, fetch, single: bool = False,
+              max_embed_bytes: int = MAX_EMBED_BYTES) -> bytes:
     """fetch(storage_key) -> bytes. Images are embedded inline; attached PDFs are appended right after their application."""
     width = A4[0] - 36 * mm
+    embedded = 0
     max_img_h = A4[1] - 80 * mm
     writer = PdfWriter()
 
@@ -328,6 +334,10 @@ def build_pdf(user: dict, apps: list, rounds: list, questions: list, attachments
                 ft = (att.get("file_type") or "").lower()
                 name = att.get("file_name") or "attachment"
                 is_pdf = ft == "application/pdf" or name.lower().endswith(".pdf")
+                if embedded + int(att.get("size") or 0) > max_embed_bytes:
+                    story.append(P(f"Not included, the report reached its size limit: {name} ({_size(att.get('size'))})", "small"))
+                    continue
+                embedded += int(att.get("size") or 0)
                 try:
                     content = fetch(att["storage_key"])
                 except Exception as exc:

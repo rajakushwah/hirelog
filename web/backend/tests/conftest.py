@@ -49,6 +49,34 @@ def make_client() -> Client:
     return Client(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
 
 
+async def make_pro(client: Client) -> None:
+    from app.db import get_sessionmaker
+    from app.models import Subscription
+
+    uid = (await client.get("/api/auth/me")).json()["user_id"]
+    async with get_sessionmaker()() as db:
+        await db.merge(Subscription(user_id=uid, comp_reason="test"))
+        await db.commit()
+
+
+async def make_admin(client: Client, email: str) -> str:
+    """Admin with an authenticator app already set up and verified in this client's session. Returns the secret."""
+    from sqlalchemy import select
+
+    from app import mfa
+    from app.db import get_sessionmaker
+    from app.models import User
+
+    secret = mfa.new_secret()
+    async with get_sessionmaker()() as db:
+        user = await db.scalar(select(User).where(User.email == email))
+        user.is_admin, user.totp_secret = True, secret
+        await db.commit()
+    r = await client.post("/api/auth/mfa/verify", json={"code": mfa._code(secret, mfa.current_step())})
+    assert r.status_code == 200, r.text
+    return secret
+
+
 async def signup(client: Client, name: str = "Test User") -> dict:
     email = f"{uuid.uuid4().hex[:10]}@example.com"
     r = await client.post("/api/auth/register", json={"name": name, "email": email, "password": "correct horse battery"})
@@ -60,6 +88,7 @@ async def signup(client: Client, name: str = "Test User") -> dict:
 async def client():
     async with make_client() as c:
         await signup(c)
+        await make_pro(c)
         yield c
 
 
@@ -67,6 +96,14 @@ async def client():
 async def other():
     async with make_client() as c:
         await signup(c, "Other User")
+        await make_pro(c)
+        yield c
+
+
+@pytest.fixture
+async def free():
+    async with make_client() as c:
+        await signup(c, "Free User")
         yield c
 
 
