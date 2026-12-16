@@ -1,7 +1,7 @@
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { View, Text, FlatList, Pressable, TextInput, ActivityIndicator, RefreshControl } from "react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useRouter, useFocusEffect } from "expo-router";
+import { useRouter, useFocusEffect, useLocalSearchParams } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MagnifyingGlass, Plus, Buildings } from "phosphor-react-native";
 
@@ -13,6 +13,12 @@ import { APPLICATION_STATUSES } from "@/src/constants";
 import { makeStyles, spacing, radius, fontSize, useTheme } from "@/src/theme";
 
 const FILTER_OPTIONS = ["All", ...APPLICATION_STATUSES] as const;
+const SORT_LABELS = ["Newest applied", "Oldest applied", "Recently updated"] as const;
+const SORT_VALUES: Record<(typeof SORT_LABELS)[number], string> = {
+  "Newest applied": "applied_desc",
+  "Oldest applied": "applied_asc",
+  "Recently updated": "updated_desc",
+};
 
 export default function ApplicationsScreen() {
   const insets = useSafeAreaInsets();
@@ -20,15 +26,36 @@ export default function ApplicationsScreen() {
   const { colors } = useTheme();
   const router = useRouter();
   const qc = useQueryClient();
-  const [filter, setFilter] = useState<(typeof FILTER_OPTIONS)[number]>("All");
+  const params = useLocalSearchParams<{ status?: string }>();
+  const initialFilter = FILTER_OPTIONS.includes(params.status as any)
+    ? (params.status as (typeof FILTER_OPTIONS)[number])
+    : "All";
+  const [filter, setFilter] = useState<(typeof FILTER_OPTIONS)[number]>(initialFilter);
+  const [sortLabel, setSortLabel] = useState<(typeof SORT_LABELS)[number]>("Newest applied");
   const [q, setQ] = useState("");
 
+  useEffect(() => {
+    if (params.status && FILTER_OPTIONS.includes(params.status as any)) {
+      setFilter(params.status as (typeof FILTER_OPTIONS)[number]);
+    }
+  }, [params.status]);
+
+  const sort = SORT_VALUES[sortLabel];
+
   const { data, isLoading, refetch, isRefetching } = useQuery<any[]>({
-    queryKey: ["apps", filter, q],
-    queryFn: () => apiFetch<any[]>(`/applications?status=${encodeURIComponent(filter)}&q=${encodeURIComponent(q)}`),
+    queryKey: ["apps", filter, q, sort],
+    queryFn: () =>
+      apiFetch<any[]>(
+        `/applications?status=${encodeURIComponent(filter)}&q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}`,
+      ),
   });
 
-  useFocusEffect(useCallback(() => { qc.invalidateQueries({ queryKey: ["apps"] }); }, [qc]));
+  useFocusEffect(
+    useCallback(() => {
+      qc.invalidateQueries({ queryKey: ["apps"] });
+      qc.invalidateQueries({ queryKey: ["billing"] });
+    }, [qc]),
+  );
 
   return (
     <View style={[styles.wrap, { paddingTop: insets.top }]}>
@@ -37,7 +64,7 @@ export default function ApplicationsScreen() {
         <View style={styles.search}>
           <MagnifyingGlass color={colors.muted} size={18} />
           <TextInput
-            placeholder="Search company or role"
+            placeholder="Search company, role, location or recruiter"
             placeholderTextColor={colors.muted}
             value={q}
             onChangeText={setQ}
@@ -47,15 +74,20 @@ export default function ApplicationsScreen() {
         </View>
       </View>
       <ChipRow options={FILTER_OPTIONS} value={filter} onChange={setFilter} testID="applications-filter" />
+      <ChipRow options={SORT_LABELS} value={sortLabel} onChange={setSortLabel} testID="applications-sort" />
 
       {isLoading ? (
         <ActivityIndicator color={colors.brandPrimary} style={{ marginTop: spacing.xl }} />
       ) : (data?.length ?? 0) === 0 ? (
         <EmptyState
-          title="No applications yet"
-          subtitle="Log your first application to start tracking offers, rejections and interview rounds."
-          actionLabel="Add application"
-          onAction={() => router.push("/application/new")}
+          title={q || filter !== "All" ? "No matches" : "No applications yet"}
+          subtitle={
+            q || filter !== "All"
+              ? "Try a different search or status filter."
+              : "Log your first application to start tracking offers, rejections and interview rounds."
+          }
+          actionLabel={q || filter !== "All" ? undefined : "Add application"}
+          onAction={q || filter !== "All" ? undefined : () => router.push("/application/new")}
           testID="apps-empty"
         />
       ) : (

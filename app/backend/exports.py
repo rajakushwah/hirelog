@@ -164,14 +164,14 @@ def _footer(canvas, doc):
     canvas.saveState()
     canvas.setFont("Vera", 8)
     canvas.setFillColor(MUTED)
-    canvas.drawString(18 * mm, 10 * mm, "Interview Tracker report")
+    canvas.drawString(18 * mm, 10 * mm, "HireLog — Interview Tracker report")
     canvas.restoreState()
 
 
 def _render(story: list) -> bytes:
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm, topMargin=16 * mm, bottomMargin=18 * mm,
-                            title="Interview Tracker report")
+                            title="HireLog — Interview Tracker report")
     doc.build(story, onFirstPage=_footer, onLaterPages=_footer)
     return buf.getvalue()
 
@@ -191,7 +191,7 @@ def build_pdf(user: dict, apps: list, rounds: list, questions: list, attachments
     for a in apps:
         status_counts[a.get("application_status", "")] = status_counts.get(a.get("application_status", ""), 0) + 1
     cover = [
-        P("Interview Tracker", "title"),
+        P("HireLog — Interview Tracker", "title"),
         P(
             f"{apps[0].get('company_name')} interview experience — {apps[0].get('job_role', '')}" if single
             else f"Job-search report for {user.get('name') or user.get('email')}",
@@ -300,6 +300,9 @@ def build_pdf(user: dict, apps: list, rounds: list, questions: list, attachments
     return out.getvalue()
 
 
+from plans import require_feature
+
+
 def build_exports_router(db, get_object, find_session) -> APIRouter:
     router = APIRouter(prefix="/api")
 
@@ -311,6 +314,8 @@ def build_exports_router(db, get_object, find_session) -> APIRouter:
         user = await db.users.find_one({"user_id": session["user_id"]}, {"_id": 0})
         if not user:
             raise HTTPException(status_code=401, detail="user_not_found")
+        if user.get("disabled_at"):
+            raise HTTPException(status_code=403, detail="account_disabled")
         return user
 
     async def _load(uid: str, application_id: Optional[str]):
@@ -332,11 +337,12 @@ def build_exports_router(db, get_object, find_session) -> APIRouter:
         authorization: Optional[str] = Header(None),
     ):
         user = await _user(authorization, token)
+        await require_feature(db, user, "exports")
         apps, rounds, questions, attachments = await _load(user["user_id"], application_id)
         data = {"Applications": apps, "Interview_Rounds": rounds, "Interview_Questions": questions, "Attachments": attachments}
         content = await run_in_threadpool(build_xlsx, data)
         label = _safe_name(apps[0]["company_name"]) if application_id else "All"
-        fname = f"InterviewTracker_{label}_{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.xlsx"
+        fname = f"HireLog_{label}_{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.xlsx"
         return Response(
             content=content,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -351,12 +357,13 @@ def build_exports_router(db, get_object, find_session) -> APIRouter:
         authorization: Optional[str] = Header(None),
     ):
         user = await _user(authorization, token)
+        await require_feature(db, user, "exports")
         apps, rounds, questions, attachments = await _load(user["user_id"], application_id)
         content = await run_in_threadpool(
             build_pdf, user, apps, rounds, questions, attachments, lambda p: get_object(p)[0], bool(application_id)
         )
         label = _safe_name(apps[0]["company_name"]) if application_id else "Report"
-        fname = f"InterviewTracker_{label}_{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.pdf"
+        fname = f"HireLog_{label}_{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.pdf"
         return Response(content=content, media_type="application/pdf",
                         headers={"Content-Disposition": f'inline; filename="{fname}"', "Cache-Control": "no-store",
                                  "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"})

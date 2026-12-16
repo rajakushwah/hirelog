@@ -147,7 +147,7 @@ export default function OfferCardScreen() {
             ) : null}
 
             <Text style={styles.footer}>
-              {passed ? `${passed} round${passed === 1 ? "" : "s"} cleared · ` : ""}Tracked with Interview Tracker
+              {passed ? `${passed} round${passed === 1 ? "" : "s"} cleared · ` : ""}Tracked with HireLog
             </Text>
           </LinearGradient>
         </View>

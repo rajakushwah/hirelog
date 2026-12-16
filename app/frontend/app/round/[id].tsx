@@ -4,11 +4,13 @@ import { ConfirmSheet } from "@/src/components/ConfirmSheet";
 import { useRouter, useLocalSearchParams } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, PencilSimple, Trash, Plus, Images, Camera, FileText, LinkSimple, VideoCamera, X } from "phosphor-react-native";
+import { ArrowLeft, PencilSimple, Trash, Plus, Images, Camera, FileText, LinkSimple, VideoCamera, X, CalendarPlus, DownloadSimple } from "phosphor-react-native";
 
 import { apiFetch, fileUrl, getToken } from "@/src/api";
 import { pickFiles, uploadAttachment, PickKind } from "@/src/attachments";
+import { downloadAndShare, safeName } from "@/src/exports";
 import { goBack } from "@/src/nav";
+import { googleCalendarUrl } from "@/src/util";
 import { StatusBadge } from "@/src/components/StatusBadge";
 import { makeStyles, spacing, radius, fontSize, useTheme } from "@/src/theme";
 
@@ -21,6 +23,8 @@ export default function RoundDetail() {
   const qc = useQueryClient();
   const [uploading, setUploading] = useState(false);
   const [token, setToken] = useState<string | null>(null);
+  const [calBusy, setCalBusy] = useState(false);
+  const [calError, setCalError] = useState<string | null>(null);
 
   React.useEffect(() => { getToken().then(setToken); }, []);
 
@@ -52,14 +56,16 @@ export default function RoundDetail() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["questions-for", id] }),
   });
 
-  // confirm target: "round" or a question_id
   const [confirmTarget, setConfirmTarget] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const confirmDelete = () => setConfirmTarget("round");
 
   const delA = useMutation({
     mutationFn: (aid: string) => apiFetch(`/attachments/${aid}`, { method: "DELETE" }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["attachments", id] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["attachments", id] });
+      qc.invalidateQueries({ queryKey: ["billing"] });
+    },
   });
 
   const pickAndUpload = async (kind: PickKind) => {
@@ -71,16 +77,36 @@ export default function RoundDetail() {
       setUploading(true);
       for (const f of r.files) await uploadAttachment(String(id), f);
       qc.invalidateQueries({ queryKey: ["attachments", id] });
+      qc.invalidateQueries({ queryKey: ["billing"] });
     } catch (e: any) {
-      setUploadError(`Upload failed: ${String(e?.message ?? e)}`);
+      setUploadError(String(e?.message ?? e));
     } finally {
       setUploading(false);
+    }
+  };
+
+  const downloadIcs = async () => {
+    if (!round) return;
+    setCalBusy(true);
+    setCalError(null);
+    try {
+      await downloadAndShare(
+        `/rounds/${encodeURIComponent(String(id))}/calendar.ics`,
+        `interview_${safeName(round.company_name)}_R${round.round_number}.ics`,
+        "text/calendar",
+      );
+    } catch (e: any) {
+      setCalError(String(e?.message ?? e));
+    } finally {
+      setCalBusy(false);
     }
   };
 
   if (isLoading || !round) {
     return <View style={[styles.wrap, { paddingTop: insets.top, alignItems: "center", justifyContent: "center" }]}><ActivityIndicator color={colors.brandPrimary} /></View>;
   }
+
+  const gcal = googleCalendarUrl(round);
 
   return (
     <View style={[styles.wrap, { paddingTop: insets.top }]}>
@@ -91,7 +117,9 @@ export default function RoundDetail() {
         <Pressable onPress={confirmDelete} style={styles.back} testID="delete-round"><Trash color={colors.error} size={20} /></Pressable>
       </View>
       <ScrollView contentContainerStyle={{ paddingHorizontal: spacing.xl, paddingBottom: spacing.xxxl }}>
-        <Text style={styles.company}>{round.company_name}</Text>
+        <Pressable onPress={() => router.push(`/application/${round.application_id}` as any)}>
+          <Text style={styles.company}>{round.company_name}</Text>
+        </Pressable>
         <Text style={styles.roundName}>R{round.round_number} · {round.round_name}</Text>
         <View style={{ flexDirection: "row", gap: spacing.sm, marginTop: spacing.sm, flexWrap: "wrap" }}>
           <StatusBadge status={round.interview_status} kind="interview" />
@@ -117,6 +145,22 @@ export default function RoundDetail() {
           {round.notes ? <Row label="Notes" value={round.notes} multi /> : null}
         </View>
 
+        {round.interview_date ? (
+          <View style={styles.calRow}>
+            <Pressable onPress={downloadIcs} disabled={calBusy} style={styles.calBtn} testID="round-ics-btn">
+              <DownloadSimple color={colors.onBrandTertiary} size={16} weight="bold" />
+              <Text style={styles.calBtnText}>{calBusy ? "Preparing…" : "Add to calendar (.ics)"}</Text>
+            </Pressable>
+            {gcal ? (
+              <Pressable onPress={() => Linking.openURL(gcal)} style={styles.calBtn} testID="round-gcal-btn">
+                <CalendarPlus color={colors.onBrandTertiary} size={16} weight="bold" />
+                <Text style={styles.calBtnText}>Google Calendar</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+        {calError ? <Text style={{ color: colors.error, marginTop: spacing.xs }}>{calError}</Text> : null}
+
         <View style={styles.sectionHead}>
           <Text style={styles.section}>Questions ({questions?.length ?? 0})</Text>
           <Pressable onPress={() => router.push(`/question/new?round_id=${round.round_id}` as any)} style={styles.addBtn} testID="add-question">
@@ -136,7 +180,14 @@ export default function RoundDetail() {
                 </View>
                 <Text style={styles.qText}>{q.question}</Text>
                 {q.answer ? <Text style={styles.qAnswer}>{q.answer}</Text> : null}
-                <Pressable onPress={() => setConfirmTarget(q.question_id)} style={styles.removeLink} testID={`remove-question-${q.question_id}`}><Text style={{ color: colors.error, fontSize: fontSize.sm, fontWeight: "600" }}>Remove</Text></Pressable>
+                <View style={{ flexDirection: "row", gap: spacing.md }}>
+                  <Pressable onPress={() => router.push(`/question/new?id=${q.question_id}` as any)} style={styles.removeLink}>
+                    <Text style={{ color: colors.brandPrimary, fontSize: fontSize.sm, fontWeight: "600" }}>Edit</Text>
+                  </Pressable>
+                  <Pressable onPress={() => setConfirmTarget(q.question_id)} style={styles.removeLink} testID={`remove-question-${q.question_id}`}>
+                    <Text style={{ color: colors.error, fontSize: fontSize.sm, fontWeight: "600" }}>Remove</Text>
+                  </Pressable>
+                </View>
               </View>
             ))}
           </View>
@@ -212,10 +263,13 @@ const useStyles = makeStyles((c) => ({
   rowLabel: { fontSize: fontSize.sm, color: c.muted, fontWeight: "600" },
   rowVal: { fontSize: fontSize.base, color: c.onSurface, flex: 1, textAlign: "right" },
   linkRow: { flexDirection: "row", gap: spacing.sm, alignItems: "center" },
+  calRow: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm, marginTop: spacing.md },
+  calBtn: { flexDirection: "row", alignItems: "center", gap: spacing.xs, backgroundColor: c.brandTertiary, paddingHorizontal: spacing.md, paddingVertical: spacing.sm, borderRadius: radius.pill },
+  calBtnText: { color: c.onBrandTertiary, fontWeight: "700", fontSize: fontSize.sm },
   sectionHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: spacing.xl, marginBottom: spacing.md },
   section: { fontSize: fontSize.lg, fontWeight: "800", color: c.onSurface },
   addBtn: { flexDirection: "row", alignItems: "center", gap: spacing.xs, backgroundColor: c.brandPrimary, paddingHorizontal: spacing.lg, height: 44, borderRadius: radius.pill },
-  removeLink: { alignSelf: "flex-start", minHeight: 44, justifyContent: "center", paddingRight: spacing.lg },
+  removeLink: { alignSelf: "flex-start", minHeight: 40, justifyContent: "center", paddingRight: spacing.lg },
   thumbX: { position: "absolute", top: 4, right: 4, width: 22, height: 22, borderRadius: 11, backgroundColor: c.surfaceInverse, alignItems: "center", justifyContent: "center" },
   qCard: { backgroundColor: c.surfaceSecondary, borderRadius: radius.lg, padding: spacing.lg, borderWidth: 1, borderColor: c.border, gap: spacing.sm },
   rowBetween: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },

@@ -1,32 +1,33 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Platform } from "react-native";
+import Constants, { ExecutionEnvironment } from "expo-constants";
 import * as Linking from "expo-linking";
 import * as WebBrowser from "expo-web-browser";
-import { apiFetch, setToken } from "./api";
+import { useQueryClient } from "@tanstack/react-query";
+import { apiFetch, onAuthExpired, setToken } from "./api";
+import type { AuthUser } from "./types";
 
 WebBrowser.maybeCompleteAuthSession();
 
-export type AuthUser = {
-  user_id: string;
-  name: string;
-  email: string;
-  profile_image?: string | null;
-  created_at?: string;
-};
+export type { AuthUser };
 
 type AuthCtx = {
   user: AuthUser | null;
   loading: boolean;
+  authError: string | null;
   signInWithGoogle: () => Promise<void>;
-  logout: () => Promise<void>;
+  logout: (everywhere?: boolean) => Promise<void>;
+  deleteAccount: () => Promise<void>;
   refresh: () => Promise<void>;
 };
 
 const Ctx = createContext<AuthCtx>({
   user: null,
   loading: true,
+  authError: null,
   signInWithGoogle: async () => {},
   logout: async () => {},
+  deleteAccount: async () => {},
   refresh: async () => {},
 });
 
@@ -40,11 +41,37 @@ function extractSessionId(url: string | null | undefined): string | null {
   return m ? decodeURIComponent(m[1]) : null;
 }
 
+function getAuthRedirectUrl(): string {
+  const isExpoGo =
+    Constants.appOwnership === "expo" ||
+    Constants.executionEnvironment === ExecutionEnvironment.StoreClient ||
+    Boolean(Constants.expoGoConfig);
+  if (isExpoGo) {
+    const hostUri =
+      Constants.expoGoConfig?.debuggerHost ||
+      Constants.expoConfig?.hostUri;
+    if (hostUri) {
+      return `exp://${hostUri}`;
+    }
+    return Linking.createURL("", { scheme: "exp" });
+  }
+  return Linking.createURL("");
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [loading, setLoading] = useState(true);
-  const processedRef = useRef<Set<string>>(new Set());
+  const [authError, setAuthError] = useState<string | null>(null);
+  const inFlightRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const capturedUrlRef = useRef<string | null>(null);
+  const qc = useQueryClient();
+
+  const signedOut = useCallback(() => {
+    setUser(null);
+    qc.clear();
+  }, [qc]);
+
+  useEffect(() => onAuthExpired(signedOut), [signedOut]);
 
   const refresh = useCallback(async () => {
     try {
@@ -55,20 +82,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const exchangeSession = useCallback(async (sessionId: string) => {
-    if (processedRef.current.has(sessionId)) return;
-    processedRef.current.add(sessionId);
-    try {
-      const data = await apiFetch<{ session_token: string; user: AuthUser }>("/auth/session", {
-        method: "POST",
-        body: JSON.stringify({ session_id: sessionId }),
-      });
-      await setToken(data.session_token);
-      setUser(data.user);
-    } catch (e) {
-      console.warn("session exchange failed", e);
-    }
-  }, []);
+  const exchangeSession = useCallback(async (sessionId: string): Promise<boolean> => {
+    const existing = inFlightRef.current.get(sessionId);
+    if (existing) return existing;
+    const job = (async () => {
+      try {
+        setAuthError(null);
+        const data = await apiFetch<{ session_token: string; user: AuthUser }>("/auth/session", {
+          method: "POST",
+          body: JSON.stringify({ session_id: sessionId }),
+        });
+        await setToken(data.session_token);
+        qc.clear();
+        setUser(data.user);
+        return true;
+      } catch (e: any) {
+        console.warn("session exchange failed", e);
+        setAuthError(e?.message || "Sign-in failed. Please try again.");
+        inFlightRef.current.delete(sessionId);
+        return false;
+      }
+    })();
+    inFlightRef.current.set(sessionId, job);
+    return job;
+  }, [qc]);
 
   // Web: parse URL on mount
   useEffect(() => {
@@ -101,7 +138,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const sub = Linking.addEventListener("url", (ev) => {
       capturedUrlRef.current = ev.url;
       const sid = extractSessionId(ev.url);
-      if (sid) exchangeSession(sid).then(() => refresh());
+      if (sid) {
+        exchangeSession(sid).then((ok) => {
+          if (ok) refresh();
+        });
+      }
     });
     return () => sub.remove();
   }, [exchangeSession, refresh]);
@@ -113,7 +154,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       window.location.href = authUrl;
       return;
     }
-    const redirectUrl = Linking.createURL("");
+    setAuthError(null);
+    const redirectUrl = getAuthRedirectUrl();
     const authUrl = `https://auth.emergentagent.com/?redirect=${encodeURIComponent(redirectUrl)}`;
     capturedUrlRef.current = null;
     const result = await WebBrowser.openAuthSessionAsync(authUrl, redirectUrl);
@@ -122,21 +164,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!returned) returned = await Linking.getInitialURL();
     const sid = extractSessionId(returned);
     if (sid) {
-      await exchangeSession(sid);
-      await refresh();
+      const ok = await exchangeSession(sid);
+      if (ok) await refresh();
+    } else if ((result as any)?.type && (result as any).type !== "cancel" && (result as any).type !== "dismiss") {
+      setAuthError("Sign-in did not return a session. Please try again.");
     }
   }, [exchangeSession, refresh]);
 
-  const logout = useCallback(async () => {
+  const logout = useCallback(async (everywhere = false) => {
     try {
-      await apiFetch("/auth/logout", { method: "POST" });
+      await apiFetch(everywhere ? "/auth/logout-all" : "/auth/logout", { method: "POST" });
     } catch {}
     await setToken(null);
-    setUser(null);
-  }, []);
+    signedOut();
+  }, [signedOut]);
+
+  const deleteAccount = useCallback(async () => {
+    await apiFetch("/auth/me", { method: "DELETE", body: JSON.stringify({ confirm: "DELETE" }) });
+    await setToken(null);
+    signedOut();
+  }, [signedOut]);
 
   return (
-    <Ctx.Provider value={{ user, loading, signInWithGoogle, logout, refresh }}>
+    <Ctx.Provider value={{ user, loading, authError, signInWithGoogle, logout, deleteAccount, refresh }}>
       {children}
     </Ctx.Provider>
   );

@@ -3,10 +3,12 @@ import { Modal, View, Text, Pressable, ActivityIndicator } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Table, FilePdf } from "phosphor-react-native";
 
+import { useRouter } from "expo-router";
+import { useIsPro, PRO_PATH } from "../billing";
 import { downloadAndShare, today, safeName, XLSX_MIME, PDF_MIME } from "../exports";
+import { UpgradeCard } from "./Pro";
 import { makeStyles, spacing, radius, fontSize, useTheme } from "../theme";
 
-// Bottom sheet to export ONE application (its rounds, questions and attachments only).
 export function ExportApplicationSheet({
   visible,
   onClose,
@@ -18,6 +20,8 @@ export function ExportApplicationSheet({
   applicationId: string;
   companyName: string;
 }) {
+  const isPro = useIsPro();
+  const router = useRouter();
   const styles = useStyles();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
@@ -27,14 +31,14 @@ export function ExportApplicationSheet({
   const run = async (kind: "sheet" | "pdf") => {
     setBusy(kind);
     setMsg(null);
-    const base = `InterviewTracker_${safeName(companyName)}_${today()}`;
+    const base = `HireLog_${safeName(companyName)}_${today()}`;
     const appQ = encodeURIComponent(applicationId);
     try {
       if (kind === "sheet") await downloadAndShare(`/export/sheet?application_id=${appQ}`, `${base}.xlsx`, XLSX_MIME);
       else await downloadAndShare(`/export/pdf?application_id=${appQ}`, `${base}.pdf`, PDF_MIME);
       setMsg({ text: `${kind === "sheet" ? "Spreadsheet" : "PDF"} for ${companyName} is ready.`, ok: true });
-    } catch {
-      setMsg({ text: "Couldn't create the file. Check your connection and try again.", ok: false });
+    } catch (e: any) {
+      setMsg({ text: e?.message || "Couldn't create the file. Check your connection and try again.", ok: false });
     } finally {
       setBusy(null);
     }
@@ -54,7 +58,24 @@ export function ExportApplicationSheet({
           <Text style={styles.title}>Export {companyName}</Text>
           <Text style={styles.sub}>Only this application, its interview rounds, questions and attachments are included.</Text>
 
-          <Pressable style={styles.option} onPress={() => run("sheet")} disabled={!!busy} testID="export-app-sheet-button">
+          {!isPro ? (
+            <UpgradeCard
+              compact
+              title="Exports are part of Pro"
+              text="Upgrade to download this application as Excel or PDF."
+              onPress={() => {
+                close();
+                router.push(PRO_PATH as any);
+              }}
+            />
+          ) : null}
+
+          <Pressable
+            style={[styles.option, !isPro && { opacity: 0.45 }]}
+            onPress={() => run("sheet")}
+            disabled={!!busy || !isPro}
+            testID="export-app-sheet-button"
+          >
             <View style={styles.icon}><Table color={colors.onBrandTertiary} size={20} weight="bold" /></View>
             <View style={{ flex: 1 }}>
               <Text style={styles.optTitle}>Excel spreadsheet</Text>
@@ -63,7 +84,12 @@ export function ExportApplicationSheet({
             {busy === "sheet" ? <ActivityIndicator color={colors.brandPrimary} /> : null}
           </Pressable>
 
-          <Pressable style={styles.option} onPress={() => run("pdf")} disabled={!!busy} testID="export-app-pdf-button">
+          <Pressable
+            style={[styles.option, !isPro && { opacity: 0.45 }]}
+            onPress={() => run("pdf")}
+            disabled={!!busy || !isPro}
+            testID="export-app-pdf-button"
+          >
             <View style={styles.icon}><FilePdf color={colors.onBrandTertiary} size={20} weight="bold" /></View>
             <View style={{ flex: 1 }}>
               <Text style={styles.optTitle}>PDF report</Text>

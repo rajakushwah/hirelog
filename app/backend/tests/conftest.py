@@ -38,6 +38,11 @@ def _test_session():
         {"$setOnInsert": {"user_id": TEST_USER_ID, "email": TEST_EMAIL, "name": "Test User", "created_at": datetime.now(timezone.utc)}},
         upsert=True,
     )
+    db.subscriptions.update_one(
+        {"user_id": TEST_USER_ID},
+        {"$set": {"user_id": TEST_USER_ID, "comp_reason": "test", "comp_until": None}},
+        upsert=True,
+    )
     token = os.environ["HIRELOG_TEST_TOKEN"]
     seed_session(db, TEST_USER_ID, token)
     yield

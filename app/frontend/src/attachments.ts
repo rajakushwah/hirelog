@@ -1,6 +1,6 @@
 import * as ImagePicker from "expo-image-picker";
 import * as DocumentPicker from "expo-document-picker";
-import { API_URL, getToken } from "./api";
+import { API_URL, ApiError, getToken } from "./api";
 import { uploadForm, LocalFile } from "./utils/upload";
 
 export type PickKind = "gallery" | "camera" | "doc";
@@ -51,5 +51,12 @@ export async function uploadAttachment(roundId: string, file: LocalFile): Promis
     fields: { round_id: roundId },
     files: { file },
   });
-  if (!res.ok) throw new Error(res.status === 402 ? "Storage credits exhausted" : `Upload failed (HTTP ${res.status})`);
+  if (!res.ok) {
+    let detail = `http_${res.status}`;
+    try {
+      const parsed = await res.json();
+      if (typeof parsed?.detail === "string") detail = parsed.detail;
+    } catch {}
+    throw new ApiError(res.status, detail);
+  }
 }

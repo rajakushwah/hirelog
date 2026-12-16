@@ -2,27 +2,39 @@ import React, { useState } from "react";
 import { View, Text, Pressable, ActivityIndicator } from "react-native";
 import { Table, FilePdf } from "phosphor-react-native";
 
+import { useIsPro } from "../billing";
 import { downloadAndShare, today } from "../exports";
+import { UpgradeCard } from "./Pro";
 import { makeStyles, spacing, radius, fontSize, useTheme } from "../theme";
 
 export function ExportCard() {
+  const isPro = useIsPro();
   const styles = useStyles();
   const { colors } = useTheme();
   const [busy, setBusy] = useState<null | "sheet" | "pdf">(null);
   const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
+
+  if (!isPro) {
+    return (
+      <UpgradeCard
+        title="Exports are part of Pro"
+        text="Download all your applications as an Excel sheet or a full PDF report with attachments."
+      />
+    );
+  }
 
   const run = async (kind: "sheet" | "pdf") => {
     setBusy(kind);
     setMsg(null);
     try {
       if (kind === "sheet") {
-        await downloadAndShare("/export/sheet", `InterviewTracker_All_${today()}.xlsx`, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+        await downloadAndShare("/export/sheet", `HireLog_All_${today()}.xlsx`, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
       } else {
-        await downloadAndShare("/export/pdf", `InterviewTracker_Report_${today()}.pdf`, "application/pdf");
+        await downloadAndShare("/export/pdf", `HireLog_Report_${today()}.pdf`, "application/pdf");
       }
       setMsg({ text: kind === "sheet" ? "Spreadsheet ready. Open it with Google Sheets or save it to Drive." : "PDF report ready.", ok: true });
-    } catch {
-      setMsg({ text: "Couldn't create the file. Check your connection and try again.", ok: false });
+    } catch (e: any) {
+      setMsg({ text: e?.message || "Couldn't create the file. Check your connection and try again.", ok: false });
     } finally {
       setBusy(null);
     }

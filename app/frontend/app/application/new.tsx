@@ -5,10 +5,14 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft } from "phosphor-react-native";
 
-import { apiFetch } from "@/src/api";
+import { apiFetch, ApiError } from "@/src/api";
+import { useBilling } from "@/src/billing";
 import { goBack } from "@/src/nav";
+import { todayLocal } from "@/src/util";
 import { Field } from "@/src/components/Field";
+import { DatePickerField } from "@/src/components/DateTimePickers";
 import { ChipRow } from "@/src/components/ChipRow";
+import { UpgradeCard } from "@/src/components/Pro";
 import { APPLICATION_STATUSES, JOB_SOURCES, JOB_TYPES } from "@/src/constants";
 import { makeStyles, spacing, radius, fontSize, useTheme } from "@/src/theme";
 
@@ -29,7 +33,7 @@ export default function ApplicationForm() {
     job_location: "",
     job_type: "Full-time",
     employment_type: "",
-    applied_date: new Date().toISOString().slice(0, 10),
+    applied_date: todayLocal(),
     job_source: "LinkedIn",
     recruiter_name: "",
     recruiter_email: "",
@@ -46,6 +50,10 @@ export default function ApplicationForm() {
     enabled: isEdit,
   });
 
+  const { data: billing } = useBilling(!isEdit);
+  const cap = billing?.limits.max_applications ?? null;
+  const atLimit = !isEdit && !!billing && billing.plan === "free" && cap !== null && (billing.usage.applications ?? 0) >= cap;
+
   useEffect(() => {
     if (existing) setForm((f: any) => ({ ...f, ...existing }));
   }, [existing]);
@@ -58,6 +66,7 @@ export default function ApplicationForm() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["apps"] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
+      qc.invalidateQueries({ queryKey: ["billing"] });
       qc.invalidateQueries({ queryKey: ["app", id] });
       goBack(router, "/(tabs)/applications");
     },
@@ -73,6 +82,13 @@ export default function ApplicationForm() {
       </View>
       <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined} style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={{ padding: spacing.xl, paddingBottom: spacing.xxxl, gap: spacing.md }}>
+          {atLimit ? (
+            <UpgradeCard
+              compact
+              title={`Free plan limit reached (${billing?.usage.applications}/${cap} applications)`}
+              text="Upgrade to Pro to log unlimited applications."
+            />
+          ) : null}
           <Field label="Company name *" value={form.company_name} onChangeText={(v: string) => set("company_name", v)} testID="field-company" />
           <Field label="Job role *" value={form.job_role} onChangeText={(v: string) => set("job_role", v)} testID="field-role" />
           <Field label="Location" value={form.job_location} onChangeText={(v: string) => set("job_location", v)} />
@@ -84,7 +100,8 @@ export default function ApplicationForm() {
           <Text style={styles.label}>Status</Text>
           <ChipRow options={APPLICATION_STATUSES} value={form.application_status} onChange={(v) => set("application_status", v)} />
 
-          <Field label="Applied date (YYYY-MM-DD)" value={form.applied_date} onChangeText={(v: string) => set("applied_date", v)} testID="field-date" />
+          <DatePickerField label="Applied date" value={form.applied_date} onChange={(v) => set("applied_date", v)} testID="field-date" />
+          <Field label="Employment type" value={form.employment_type} onChangeText={(v: string) => set("employment_type", v)} placeholder="e.g. Permanent, C2H" />
           <Field label="Recruiter name" value={form.recruiter_name} onChangeText={(v: string) => set("recruiter_name", v)} />
           <Field label="Recruiter email" value={form.recruiter_email} onChangeText={(v: string) => set("recruiter_email", v)} autoCapitalize="none" keyboardType="email-address" />
           <Field label="Recruiter phone" value={form.recruiter_phone} onChangeText={(v: string) => set("recruiter_phone", v)} keyboardType="phone-pad" />
@@ -92,6 +109,20 @@ export default function ApplicationForm() {
           <Field label="Offered CTC" value={form.offered_ctc} onChangeText={(v: string) => set("offered_ctc", v)} />
           <Field label="Notice period" value={form.notice_period} onChangeText={(v: string) => set("notice_period", v)} />
           <Field label="Description / notes" value={form.job_description} onChangeText={(v: string) => set("job_description", v)} multiline />
+
+          {save.error ? (
+            save.error instanceof ApiError && save.error.detail === "application_limit" ? (
+              <UpgradeCard
+                compact
+                title="Free plan limit reached (5 applications)"
+                text="Upgrade to Pro to log unlimited applications."
+              />
+            ) : (
+              <Text style={{ color: colors.error }} testID="app-form-error">
+                {(save.error as Error).message}
+              </Text>
+            )
+          ) : null}
 
           <Pressable
             onPress={() => save.mutate()}

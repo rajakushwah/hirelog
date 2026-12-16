@@ -7,7 +7,7 @@ import { makeStyles, spacing, radius, fontSize, useTheme } from "@/src/theme";
 
 export default function LoginScreen() {
   const insets = useSafeAreaInsets();
-  const { signInWithGoogle, loading } = useAuth();
+  const { signInWithGoogle, loading, authError } = useAuth();
   const styles = useStyles();
   const { colors } = useTheme();
   const [pending, setPending] = React.useState(false);
@@ -27,13 +27,18 @@ export default function LoginScreen() {
         <View style={styles.logoCircle}>
           <Briefcase color={colors.onBrandPrimary} weight="fill" size={36} />
         </View>
-        <Text style={styles.title} testID="login-title">Interview Tracker</Text>
+        <Text style={styles.title} testID="login-title">HireLog</Text>
         <Text style={styles.sub}>
-          Track every application, round, question and offer — in one calm workspace.
+          Your job hunt, finally organised. Track every application, round, question and offer.
         </Text>
       </View>
 
       <View style={styles.bottom}>
+        {authError ? (
+          <Text style={[styles.terms, { color: colors.error }]} testID="login-error">
+            {authError}
+          </Text>
+        ) : null}
         <Pressable
           onPress={onSignIn}
           disabled={pending || loading}
@@ -50,7 +55,7 @@ export default function LoginScreen() {
           )}
         </Pressable>
         <Text style={styles.terms}>
-          By continuing you agree to let Interview Tracker store your job-search data in your private account.
+          By continuing you agree to let HireLog store your job-search data in your private account.
         </Text>
       </View>
     </View>

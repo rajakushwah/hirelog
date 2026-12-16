@@ -35,6 +35,7 @@ export default function ApplicationDetail() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["apps"] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
+      qc.invalidateQueries({ queryKey: ["billing"] });
       goBack(router, "/(tabs)/applications");
     },
   });
@@ -84,10 +85,13 @@ export default function ApplicationDetail() {
         <View style={styles.card}>
           <Row label="Location" value={app.job_location || "—"} />
           <Row label="Job type" value={app.job_type || "—"} />
+          {app.employment_type ? <Row label="Employment type" value={app.employment_type} /> : null}
           <Row label="Source" value={app.job_source || "—"} />
           <Row label="Applied on" value={app.applied_date || "—"} />
+          {app.company_website ? <Row label="Website" value={app.company_website} /> : null}
           <Row label="Recruiter" value={app.recruiter_name || "—"} />
           <Row label="Recruiter email" value={app.recruiter_email || "—"} />
+          {app.recruiter_phone ? <Row label="Recruiter phone" value={app.recruiter_phone} /> : null}
           <Row label="Expected CTC" value={app.expected_ctc || "—"} />
           <Row label="Offered CTC" value={app.offered_ctc || "—"} />
           <Row label="Notice period" value={app.notice_period || "—"} />
@@ -96,7 +100,15 @@ export default function ApplicationDetail() {
 
         <View style={styles.sectionHeader}>
           <Text style={styles.sectionTitle}>Interview rounds</Text>
-          <Pressable onPress={() => router.push(`/round/new?application_id=${app.application_id}&round_number=${(rounds?.length ?? 0) + 1}` as any)} style={styles.addBtn} testID="add-round">
+          <Pressable
+            onPress={() => {
+              const maxRound = (rounds ?? []).reduce((mx, r) => Math.max(mx, Number(r.round_number) || 0), 0);
+              const nextRound = Math.max(rounds?.length ?? 0, maxRound) + 1;
+              router.push(`/round/new?application_id=${app.application_id}&round_number=${nextRound}` as any);
+            }}
+            style={styles.addBtn}
+            testID="add-round"
+          >
             <Plus color={colors.onBrandPrimary} size={16} weight="bold" />
             <Text style={{ color: colors.onBrandPrimary, fontWeight: "700" }}>Add round</Text>
           </Pressable>

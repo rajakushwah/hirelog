@@ -12,12 +12,13 @@ from collections import deque
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Literal, Optional
 from urllib.parse import quote
 
+import certifi
 import httpx
 import requests
-from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from dotenv import load_dotenv
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -25,11 +26,28 @@ from pydantic import BaseModel, Field
 from pymongo import ASCENDING, DESCENDING, IndexModel
 from starlette.middleware.cors import CORSMiddleware
 
+from admin import build_admin_routers
+from billing import build_billing_router, cancel_before_delete
+from notifications import build_notifications_router, notify_admins, prune_old_notifications
+from plans import application_count, limits_of, max_upload_bytes, storage_used
+from security import aware, new_id, regex_query, throttle, utcnow
+
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
 mongo_url = os.environ["MONGO_URL"]
-client = AsyncIOMotorClient(mongo_url)
+_mongo_kwargs: dict = {
+    "serverSelectionTimeoutMS": 10000,
+    "connectTimeoutMS": 10000,
+    "socketTimeoutMS": 20000,
+    "maxIdleTimeMS": 45000,
+    "heartbeatFrequencyMS": 10000,
+    "retryWrites": True,
+    "retryReads": True,
+}
+if mongo_url.startswith("mongodb+srv://") or "tls=true" in mongo_url.lower() or "ssl=true" in mongo_url.lower():
+    _mongo_kwargs["tlsCAFile"] = certifi.where()
+client = AsyncIOMotorClient(mongo_url, **_mongo_kwargs)
 db = client[os.environ["DB_NAME"]]
 
 # ---------- Object Storage ----------
@@ -123,13 +141,92 @@ INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("attachment_id", ASCENDING)], name="attachment_id_unique", unique=True),
         IndexModel([("user_id", ASCENDING), ("round_id", ASCENDING)], name="user_round_att"),
     ],
+    "user_activity_days": [
+        IndexModel([("user_id", ASCENDING), ("day", ASCENDING)], name="user_day_unique", unique=True),
+        IndexModel([("day", ASCENDING)], name="day_idx"),
+    ],
+    "subscriptions": [
+        IndexModel([("user_id", ASCENDING)], name="sub_user_unique", unique=True),
+        IndexModel([("razorpay_subscription_id", ASCENDING)], name="sub_rzp_unique", unique=True,
+                   partialFilterExpression={"razorpay_subscription_id": {"$type": "string"}}),
+    ],
+    "payments": [
+        IndexModel([("payment_id", ASCENDING)], name="payment_id_unique", unique=True),
+        IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="payment_user_created"),
+    ],
+    "billing_events": [
+        IndexModel([("event_id", ASCENDING)], name="billing_event_id_unique", unique=True),
+    ],
+    "notifications": [
+        IndexModel([("notification_id", ASCENDING)], name="notification_id_unique", unique=True),
+        IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="notif_user_created"),
+        IndexModel(
+            [("user_id", ASCENDING), ("dedupe_key", ASCENDING)],
+            name="notif_user_dedupe_unique",
+            unique=True,
+            partialFilterExpression={"dedupe_key": {"$type": "string"}},
+        ),
+    ],
+    "notification_prefs": [
+        IndexModel([("user_id", ASCENDING), ("kind", ASCENDING)], name="notif_pref_unique", unique=True),
+    ],
+    "admin_audit_log": [
+        IndexModel([("entry_id", ASCENDING)], name="audit_entry_id_unique", unique=True),
+        IndexModel([("created_at", DESCENDING)], name="audit_created"),
+    ],
+    "app_access": [
+        IndexModel([("user_id", ASCENDING)], name="app_access_user_unique", unique=True),
+        IndexModel([("status", ASCENDING), ("requested_at", DESCENDING)], name="app_access_status"),
+    ],
+    "download_events": [
+        IndexModel([("event_id", ASCENDING)], name="dl_event_id_unique", unique=True),
+        IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="dl_user_created"),
+    ],
+    "contact_messages": [
+        IndexModel([("message_id", ASCENDING)], name="contact_msg_id_unique", unique=True),
+        IndexModel([("created_at", DESCENDING)], name="contact_created"),
+    ],
+    "announcements": [
+        IndexModel([("announcement_id", ASCENDING)], name="announcement_id_unique", unique=True),
+        IndexModel([("created_at", DESCENDING)], name="announcement_created"),
+    ],
 }
+
+
+async def _prune_loop() -> None:
+    await asyncio.sleep(60)
+    while True:
+        try:
+            n = await prune_old_notifications(db)
+            if n:
+                logging.getLogger(__name__).info("notifications.pruned %d", n)
+        except Exception:
+            logging.getLogger(__name__).exception("notification clean-up failed")
+        await asyncio.sleep(24 * 3600)
 
 
 async def ensure_indexes() -> None:
     # The old index was unique on session_token for every row, which breaks once migrated rows drop that field.
     with suppress(Exception):
         await db.user_sessions.drop_index("session_token_unique")
+    with suppress(Exception):
+        await db.notifications.drop_index("notif_user_dedupe")
+    # Remove any historical duplicate deduplicated notifications before enforcing unique index.
+    with suppress(Exception):
+        seen: set[tuple[str, str]] = set()
+        dup_ids: list[str] = []
+        rows = await db.notifications.find(
+            {"dedupe_key": {"$type": "string"}},
+            {"_id": 0, "notification_id": 1, "user_id": 1, "dedupe_key": 1, "created_at": 1},
+        ).sort([("created_at", ASCENDING), ("notification_id", ASCENDING)]).to_list(length=10000)
+        for row in rows:
+            key = (row.get("user_id", ""), row.get("dedupe_key", ""))
+            if key in seen:
+                dup_ids.append(row["notification_id"])
+            else:
+                seen.add(key)
+        if dup_ids:
+            await db.notifications.delete_many({"notification_id": {"$in": dup_ids}})
     for collection, models in INDEXES.items():
         for model in models:
             try:
@@ -141,14 +238,17 @@ async def ensure_indexes() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     index_task = asyncio.create_task(ensure_indexes())
+    prune_task = asyncio.create_task(_prune_loop())
     try:
         await run_in_threadpool(init_storage)
     except Exception as exc:
         logging.getLogger(__name__).error("storage init on startup: %s", exc)
     yield
+    prune_task.cancel()
     index_task.cancel()
-    with suppress(asyncio.CancelledError):
-        await index_task
+    for t in (prune_task, index_task):
+        with suppress(asyncio.CancelledError):
+            await t
     client.close()
 
 
@@ -177,12 +277,29 @@ class SessionRequest(BaseModel):
     session_id: str
 
 
+class DeleteAccountIn(BaseModel):
+    confirm: Literal["DELETE"]
+
+
+class AccessRequestIn(BaseModel):
+    note: str = Field("", max_length=500)
+
+
+class ContactIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+    email: str = Field(..., min_length=3, max_length=320)
+    topic: str = Field("General", max_length=40)
+    message: str = Field(..., min_length=10, max_length=5000)
+
+
 class User(BaseModel):
     user_id: str
     name: str
     email: str
     profile_image: Optional[str] = None
     created_at: datetime
+    is_admin: bool = False
+    mfa_enabled: bool = False
 
 
 class ApplicationIn(BaseModel):
@@ -237,8 +354,33 @@ class QuestionIn(BaseModel):
 
 
 # ---------- Auth ----------
+_TOUCH_EVERY = timedelta(minutes=5)
+
+
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _sanitize_user(user: dict) -> dict:
+    hidden = {"_id", "totp_secret", "totp_pending_secret", "totp_last_step", "password_hash"}
+    out = {k: v for k, v in user.items() if k not in hidden}
+    out["is_admin"] = bool(user.get("is_admin", False))
+    out["mfa_enabled"] = bool(user.get("totp_secret"))
+    return out
+
+
+async def record_activity(user: dict, now: Optional[datetime] = None) -> None:
+    now = now or utcnow()
+    today = now.date().isoformat()
+    last = aware(user.get("last_active_at"))
+    if last is None or last.date().isoformat() != today:
+        with suppress(Exception):
+            await db.user_activity_days.update_one(
+                {"user_id": user["user_id"], "day": today},
+                {"$setOnInsert": {"user_id": user["user_id"], "day": today}},
+                upsert=True,
+            )
+    await db.users.update_one({"user_id": user["user_id"]}, {"$set": {"last_active_at": now}})
 
 
 async def find_session(token: Optional[str]) -> dict:
@@ -254,9 +396,7 @@ async def find_session(token: Optional[str]) -> dict:
                 await db.user_sessions.update_one({"_id": session["_id"]}, {"$set": {"token_hash": h}, "$unset": {"session_token": ""}})
     if not session:
         raise HTTPException(status_code=401, detail="invalid_token")
-    exp = session.get("expires_at")
-    if exp and exp.tzinfo is None:
-        exp = exp.replace(tzinfo=timezone.utc)
+    exp = aware(session.get("expires_at"))
     if exp and exp < utcnow():
         raise HTTPException(status_code=401, detail="expired_token")
     return session
@@ -268,12 +408,25 @@ def bearer_token(authorization: Optional[str]) -> Optional[str]:
     return None
 
 
-async def get_current_user(authorization: Optional[str] = Header(None)) -> dict:
+async def get_current_session_user(authorization: Optional[str] = Header(None)) -> tuple[dict, dict]:
     session = await find_session(bearer_token(authorization))
     user = await db.users.find_one({"user_id": session["user_id"]}, {"_id": 0})
     if not user:
         raise HTTPException(status_code=401, detail="user_not_found")
-    return user
+    if user.get("disabled_at"):
+        raise HTTPException(status_code=403, detail="account_disabled")
+    now = utcnow()
+    last_seen = aware(session.get("last_seen_at") or session.get("created_at"))
+    if last_seen is None or now - last_seen > _TOUCH_EVERY:
+        sess_q = {"_id": session["_id"]} if "_id" in session else {"token_hash": session.get("token_hash")}
+        with suppress(Exception):
+            await db.user_sessions.update_one(sess_q, {"$set": {"last_seen_at": now}})
+            await record_activity(user, now)
+    return user, session
+
+
+async def get_current_user(ctx: tuple[dict, dict] = Depends(get_current_session_user)) -> dict:
+    return ctx[0]
 
 
 @api_router.post("/auth/session")
@@ -294,15 +447,18 @@ async def auth_session(payload: SessionRequest):
         raise HTTPException(status_code=401, detail="bad_session_data")
     # Our own token, not the one the auth provider returned, so a token issued for another app is never a session here.
     session_token = secrets.token_urlsafe(32)
+    now = utcnow()
 
     existing = await db.users.find_one({"email": email}, {"_id": 0})
     if existing:
+        if existing.get("disabled_at"):
+            raise HTTPException(status_code=403, detail="account_disabled")
         user_id = existing["user_id"]
         await db.users.update_one(
             {"user_id": user_id},
-            {"$set": {"name": name, "profile_image": picture}},
+            {"$set": {"name": name, "profile_image": picture, "last_login_at": now}},
         )
-        user = {**existing, "name": name, "profile_image": picture}
+        user = {**existing, "name": name, "profile_image": picture, "last_login_at": now}
     else:
         user_id = new_id("usr")
         user = {
@@ -310,25 +466,31 @@ async def auth_session(payload: SessionRequest):
             "name": name,
             "email": email,
             "profile_image": picture,
-            "created_at": utcnow(),
+            "created_at": now,
+            "last_login_at": now,
+            "last_active_at": now,
+            "is_admin": False,
         }
         await db.users.insert_one({**user})
         user.pop("_id", None)
+        await notify_admins(db, "signup", "New sign-up with Google", f"{name} ({email})", f"/admin/users/{user_id}")
 
+    await record_activity(user, now)
     await db.user_sessions.insert_one(
         {
             "token_hash": hash_token(session_token),
             "user_id": user_id,
-            "created_at": utcnow(),
-            "expires_at": utcnow() + timedelta(days=7),
+            "created_at": now,
+            "last_seen_at": now,
+            "expires_at": now + timedelta(days=7),
         }
     )
-    return {"session_token": session_token, "user": {k: v for k, v in user.items() if k != "_id"}}
+    return {"session_token": session_token, "user": _sanitize_user(user)}
 
 
 @api_router.get("/auth/me")
 async def auth_me(user: dict = Depends(get_current_user)):
-    return {k: v for k, v in user.items() if k != "_id"}
+    return _sanitize_user(user)
 
 
 @api_router.post("/auth/logout")
@@ -340,9 +502,39 @@ async def auth_logout(authorization: Optional[str] = Header(None)):
     return {"ok": True}
 
 
+@api_router.post("/auth/logout-all")
+async def auth_logout_all(user: dict = Depends(get_current_user)):
+    await db.user_sessions.delete_many({"user_id": user["user_id"]})
+    return {"ok": True}
+
+
+@api_router.delete("/auth/me", status_code=204)
+async def delete_me(payload: DeleteAccountIn, user: dict = Depends(get_current_user)):
+    uid = user["user_id"]
+    await cancel_before_delete(db, uid)
+    for col in (
+        db.applications,
+        db.interview_rounds,
+        db.interview_questions,
+        db.attachments,
+        db.user_sessions,
+        db.user_activity_days,
+        db.notifications,
+        db.notification_prefs,
+        db.subscriptions,
+        db.app_access,
+        db.users,
+    ):
+        await col.delete_many({"user_id": uid})
+    return Response(status_code=204)
+
+
 # ---------- Applications ----------
 @api_router.post("/applications")
 async def create_application(payload: ApplicationIn, user: dict = Depends(get_current_user)):
+    cap = (await limits_of(db, user)).max_applications
+    if cap is not None and await application_count(db, user["user_id"]) >= cap:
+        raise HTTPException(status_code=402, detail="application_limit")
     doc = payload.dict()
     doc["application_id"] = new_id("app")
     doc["user_id"] = user["user_id"]
@@ -362,18 +554,28 @@ async def list_applications(
     user: dict = Depends(get_current_user),
     status: Optional[str] = None,
     q: Optional[str] = None,
+    sort: Literal["applied_desc", "applied_asc", "updated_desc"] = "applied_desc",
+    limit: int = Query(500, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
 ):
     query: dict = {"user_id": user["user_id"]}
     if status and status != "All":
         query["application_status"] = status
-    if q:
-        rq = re.escape(q)
+    if q and q.strip():
+        rq = regex_query(q)
         query["$or"] = [
-            {"company_name": {"$regex": rq, "$options": "i"}},
-            {"job_role": {"$regex": rq, "$options": "i"}},
+            {"company_name": rq},
+            {"job_role": rq},
+            {"job_location": rq},
+            {"recruiter_name": rq},
         ]
-    cursor = db.applications.find(query, {"_id": 0}).sort("applied_date", -1)
-    return await cursor.to_list(length=500)
+    sort_spec = {
+        "applied_desc": [("applied_date", DESCENDING), ("created_at", DESCENDING)],
+        "applied_asc": [("applied_date", ASCENDING), ("created_at", ASCENDING)],
+        "updated_desc": [("updated_at", DESCENDING)],
+    }[sort]
+    cursor = db.applications.find(query, {"_id": 0}).sort(sort_spec).skip(offset).limit(limit)
+    return await cursor.to_list(length=limit)
 
 
 @api_router.get("/applications/{application_id}")
@@ -403,7 +605,7 @@ async def update_application(application_id: str, payload: ApplicationIn, user: 
         raise HTTPException(status_code=404, detail="not_found")
     await db.interview_rounds.update_many(
         {"application_id": application_id, "user_id": user["user_id"]},
-        {"$set": {"company_name": payload.company_name}},
+        {"$set": {"company_name": payload.company_name, "job_role": payload.job_role}},
     )
     doc = await db.applications.find_one(
         {"application_id": application_id, "user_id": user["user_id"]}, {"_id": 0}
@@ -451,6 +653,7 @@ async def create_round(payload: RoundIn, user: dict = Depends(get_current_user))
     doc["round_id"] = new_id("rnd")
     doc["user_id"] = user["user_id"]
     doc["company_name"] = app_doc["company_name"]
+    doc["job_role"] = app_doc.get("job_role") or ""
     doc["created_at"] = utcnow()
     await db.interview_rounds.insert_one({**doc})
     doc.pop("_id", None)
@@ -463,18 +666,39 @@ async def list_rounds(
     application_id: Optional[str] = None,
     status: Optional[str] = None,
     upcoming: Optional[bool] = None,
+    today: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    q: Optional[str] = None,
+    limit: int = Query(1000, ge=1, le=2000),
 ):
     query: dict = {"user_id": user["user_id"]}
     if application_id:
         query["application_id"] = application_id
-    if status:
-        query["interview_status"] = status
-    cursor = db.interview_rounds.find(query, {"_id": 0}).sort("interview_date", 1)
-    rounds = await cursor.to_list(length=1000)
     if upcoming:
-        today = utcnow().date().isoformat()
-        rounds = [r for r in rounds if (r.get("interview_date") or "") >= today and r.get("interview_status") == "Scheduled"]
-    return rounds
+        today_str = (today or utcnow().date().isoformat())[:10]
+        query["interview_status"] = {"$in": ["Scheduled", "Rescheduled"]}
+        query["interview_date"] = {"$gte": today_str}
+    elif status and status != "All":
+        query["interview_status"] = status
+    if date_from or date_to:
+        date_filter = query.get("interview_date") if isinstance(query.get("interview_date"), dict) else {}
+        if date_from:
+            date_filter["$gte"] = date_from[:10]
+        if date_to:
+            date_filter["$lte"] = date_to[:10]
+        query["interview_date"] = date_filter
+    if q and q.strip():
+        rq = regex_query(q)
+        query["$or"] = [
+            {"round_name": rq},
+            {"interviewer_name": rq},
+            {"company_name": rq},
+            {"job_role": rq},
+        ]
+    sort_spec = [("round_number", ASCENDING), ("created_at", ASCENDING)] if application_id else [("interview_date", ASCENDING), ("interview_time", ASCENDING)]
+    cursor = db.interview_rounds.find(query, {"_id": 0}).sort(sort_spec).limit(limit)
+    return await cursor.to_list(length=limit)
 
 
 @api_router.get("/rounds/{round_id}")
@@ -487,6 +711,88 @@ async def get_round(round_id: str, user: dict = Depends(get_current_user)):
     return doc
 
 
+def _ics_escape(s: str) -> str:
+    s = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", s or "")
+    return s.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\r\n", "\\n").replace("\n", "\\n")
+
+
+def _parse_ics_time(t: str) -> Optional[tuple[int, int]]:
+    t = (t or "").strip().upper()
+    m = re.match(r"^(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?$", t)
+    if not m:
+        return None
+    h, mi, ap = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+    if ap == "PM" and h < 12:
+        h += 12
+    if ap == "AM" and h == 12:
+        h = 0
+    return (h, mi) if 0 <= h < 24 and 0 <= mi < 60 else None
+
+
+def _parse_ics_minutes(d: str) -> int:
+    d = (d or "").lower()
+    hours = re.search(r"(\d+(?:\.\d+)?)\s*h", d)
+    mins = re.search(r"(\d+)\s*m", d)
+    total = (float(hours.group(1)) * 60 if hours else 0) + (int(mins.group(1)) if mins else 0)
+    if not total and d.strip().isdigit():
+        total = int(d.strip())
+    return int(total) if 0 < total <= 24 * 60 else 60
+
+
+@api_router.get("/rounds/{round_id}/calendar.ics", include_in_schema=False)
+async def round_ics(
+    round_id: str,
+    token: Optional[str] = None,
+    authorization: Optional[str] = Header(None),
+):
+    session = await find_session(bearer_token(authorization) or token)
+    rnd = await db.interview_rounds.find_one({"round_id": round_id, "user_id": session["user_id"]}, {"_id": 0})
+    if not rnd:
+        raise HTTPException(status_code=404, detail="not_found")
+    ds = (rnd.get("interview_date") or "").strip()[:10]
+    if not ds:
+        return Response(status_code=409, content="Interview date is not set")
+    try:
+        from datetime import date as _date
+        d = _date.fromisoformat(ds)
+    except ValueError:
+        return Response(status_code=409, content="Invalid interview date")
+    hm = _parse_ics_time(rnd.get("interview_time") or "")
+    if hm:
+        start = datetime.combine(d, datetime.min.time()).replace(hour=hm[0], minute=hm[1])
+        end = start + timedelta(minutes=_parse_ics_minutes(rnd.get("duration") or ""))
+        when = f"DTSTART:{start:%Y%m%dT%H%M%S}\r\nDTEND:{end:%Y%m%dT%H%M%S}"
+    else:
+        nxt = d + timedelta(days=1)
+        when = f"DTSTART;VALUE=DATE:{d:%Y%m%d}\r\nDTEND;VALUE=DATE:{nxt:%Y%m%d}"
+    desc = "\n".join(x for x in [
+        f"{rnd.get('company_name', '')} - {rnd.get('job_role', '')}".strip(" -"),
+        f"Type: {rnd.get('interview_type', '')}",
+        f"Platform: {rnd.get('interview_platform')}" if rnd.get("interview_platform") else "",
+        f"Interviewer: {rnd.get('interviewer_name')}" if rnd.get("interviewer_name") else "",
+        f"Link: {rnd.get('meeting_link')}" if rnd.get("meeting_link") else "",
+    ] if x)
+    summary_text = f"{rnd.get('company_name', '')}: R{rnd.get('round_number', 1)} {rnd.get('round_name', '')}"
+    lines = [
+        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//HireLog//HireLog Mobile//EN", "CALSCALE:GREGORIAN",
+        "BEGIN:VEVENT",
+        f"UID:{rnd['round_id']}@hirelog.local",
+        f"DTSTAMP:{utcnow():%Y%m%dT%H%M%SZ}",
+        when,
+        f"SUMMARY:{_ics_escape(summary_text)}",
+        f"DESCRIPTION:{_ics_escape(desc)}",
+        *([f"URL:{_ics_escape(rnd['meeting_link'])}"] if rnd.get("meeting_link") else []),
+        "BEGIN:VALARM", "TRIGGER:-PT1H", "ACTION:DISPLAY", "DESCRIPTION:Interview in 1 hour", "END:VALARM",
+        "BEGIN:VALARM", "TRIGGER:-P1D", "ACTION:DISPLAY", "DESCRIPTION:Interview tomorrow", "END:VALARM",
+        "END:VEVENT", "END:VCALENDAR",
+    ]
+    return Response(
+        content="\r\n".join(lines) + "\r\n",
+        media_type="text/calendar; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="interview_{rnd["round_id"]}.ics"', "Cache-Control": "no-store"},
+    )
+
+
 @api_router.put("/rounds/{round_id}")
 async def update_round(round_id: str, payload: RoundIn, user: dict = Depends(get_current_user)):
     update = normalize_round(payload.dict())
@@ -497,6 +803,7 @@ async def update_round(round_id: str, payload: RoundIn, user: dict = Depends(get
     if not app_doc:
         raise HTTPException(status_code=404, detail="application_not_found")
     update["company_name"] = app_doc["company_name"]
+    update["job_role"] = app_doc.get("job_role") or ""
     result = await db.interview_rounds.update_one(
         {"round_id": round_id, "user_id": user["user_id"]}, {"$set": update}
     )
@@ -543,22 +850,41 @@ async def create_question(payload: QuestionIn, user: dict = Depends(get_current_
 async def list_questions(
     user: dict = Depends(get_current_user),
     round_id: Optional[str] = None,
+    application_id: Optional[str] = None,
     category: Optional[str] = None,
+    difficulty: Optional[str] = None,
     q: Optional[str] = None,
+    limit: int = Query(1000, ge=1, le=2000),
+    offset: int = Query(0, ge=0),
 ):
     query: dict = {"user_id": user["user_id"]}
     if round_id:
         query["round_id"] = round_id
+    if application_id:
+        query["application_id"] = application_id
     if category and category != "All":
         query["category"] = category
-    if q:
-        rq = re.escape(q)
+    if difficulty and difficulty != "All":
+        query["difficulty"] = difficulty
+    if q and q.strip():
+        rq = regex_query(q)
         query["$or"] = [
-            {"question": {"$regex": rq, "$options": "i"}},
-            {"answer": {"$regex": rq, "$options": "i"}},
+            {"question": rq},
+            {"answer": rq},
+            {"notes": rq},
         ]
-    cursor = db.interview_questions.find(query, {"_id": 0}).sort("created_at", -1)
-    return await cursor.to_list(length=1000)
+    cursor = db.interview_questions.find(query, {"_id": 0}).sort("created_at", -1).skip(offset).limit(limit)
+    return await cursor.to_list(length=limit)
+
+
+@api_router.get("/questions/{question_id}")
+async def get_question(question_id: str, user: dict = Depends(get_current_user)):
+    doc = await db.interview_questions.find_one(
+        {"question_id": question_id, "user_id": user["user_id"]}, {"_id": 0}
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="not_found")
+    return doc
 
 
 @api_router.put("/questions/{question_id}")
@@ -680,9 +1006,14 @@ async def upload_attachment(
     if not upload_allowed(user["user_id"]):
         raise HTTPException(status_code=429, detail="too_many_requests")
 
-    data = await read_capped(file, MAX_UPLOAD_BYTES)
+    data = await read_capped(file, max_upload_bytes())
     if not data:
         raise HTTPException(status_code=422, detail="empty_file")
+    limits = await limits_of(db, user)
+    if len(data) > limits.max_file_bytes:
+        raise HTTPException(status_code=413, detail="plan_file_limit")
+    if await storage_used(db, user["user_id"]) + len(data) > limits.storage_bytes:
+        raise HTTPException(status_code=402, detail="storage_limit")
     detected = detect_type(data, file.filename or "")
     if detected is None:
         raise HTTPException(status_code=415, detail="unsupported_file_type")
@@ -762,20 +1093,24 @@ async def delete_attachment(attachment_id: str, user: dict = Depends(get_current
 
 # ---------- Dashboard ----------
 @api_router.get("/dashboard/stats")
-async def dashboard_stats(user: dict = Depends(get_current_user)):
+async def dashboard_stats(user: dict = Depends(get_current_user), today: Optional[str] = None):
     uid = user["user_id"]
     apps = await db.applications.find({"user_id": uid}, {"_id": 0}).to_list(length=2000)
     rounds = await db.interview_rounds.find({"user_id": uid}, {"_id": 0}).to_list(length=5000)
+    total_questions = int(await db.interview_questions.count_documents({"user_id": uid}))
 
     status_counts: dict[str, int] = {}
     for a in apps:
         s = a.get("application_status", "Applied")
         status_counts[s] = status_counts.get(s, 0) + 1
 
-    today_iso = utcnow().date().isoformat()
-    scheduled = [r for r in rounds if r.get("interview_status") == "Scheduled"]
+    today_iso = (today or utcnow().date().isoformat())[:10]
+    scheduled = [r for r in rounds if r.get("interview_status") in ("Scheduled", "Rescheduled")]
     completed = [r for r in rounds if r.get("interview_status") == "Completed"]
-    upcoming = [r for r in scheduled if (r.get("interview_date") or "") >= today_iso]
+    upcoming = sorted(
+        [r for r in scheduled if (r.get("interview_date") or "") >= today_iso],
+        key=lambda r: (r.get("interview_date") or "", r.get("interview_time") or ""),
+    )
 
     # Applications by month (last 6 months)
     by_month: dict[str, int] = {}
@@ -804,8 +1139,10 @@ async def dashboard_stats(user: dict = Depends(get_current_user)):
         for s in ("Applied", "Recruiter Screening", "Interview Scheduled", "Interview In Progress", "On Hold", "Interested")
     )
 
+    locked = not (await limits_of(db, user)).analytics
+
     return {
-        "total_companies": len({a.get("company_name") for a in apps if a.get("company_name")}),
+        "total_companies": len({a.get("company_name", "").strip().lower() for a in apps if a.get("company_name")}),
         "total_applications": len(apps),
         "total_interviews_scheduled": len(scheduled),
         "interviews_completed": len(completed),
@@ -813,12 +1150,95 @@ async def dashboard_stats(user: dict = Depends(get_current_user)):
         "offers": offers,
         "rejections": rejections,
         "in_progress": in_progress,
-        "status_distribution": [{"status": k, "count": v} for k, v in status_counts.items()],
-        "applications_by_month": monthly,
-        "rounds_by_company": rounds_by_company,
+        "total_questions": total_questions,
+        "status_distribution": [] if locked else [
+            {"status": k, "count": v} for k, v in sorted(status_counts.items(), key=lambda x: -x[1])
+        ],
+        "applications_by_month": [] if locked else monthly,
+        "rounds_by_company": [] if locked else rounds_by_company,
         "upcoming_rounds": upcoming[:5],
+        "analytics_locked": locked,
     }
 
+
+# ---------- App Access & Contact ----------
+@api_router.get("/downloads/access")
+async def get_download_access(user: dict = Depends(get_current_user)):
+    row = await db.app_access.find_one({"user_id": user["user_id"]}, {"_id": 0})
+    if (await limits_of(db, user)).mobile_app:
+        status_val = "approved"
+    else:
+        status_val = row.get("status", "none") if row else "none"
+    return {
+        "status": status_val,
+        "note": row.get("note", "") if row else "",
+        "requested_at": aware(row.get("requested_at")) if row else None,
+        "decided_at": aware(row.get("decided_at")) if row else None,
+    }
+
+
+@api_router.post("/downloads/access")
+async def request_download_access(payload: AccessRequestIn, user: dict = Depends(get_current_user)):
+    throttle(f"app-access:{user['user_id']}", 5, 3600)
+    cur = await get_download_access(user)
+    if cur["status"] in ("approved", "pending"):
+        return cur
+    now = utcnow()
+    await db.app_access.update_one(
+        {"user_id": user["user_id"]},
+        {
+            "$set": {
+                "user_id": user["user_id"],
+                "status": "pending",
+                "note": payload.note.strip(),
+                "requested_at": now,
+                "decided_at": None,
+                "decided_by": "",
+            }
+        },
+        upsert=True,
+    )
+    await notify_admins(
+        db,
+        "access_request",
+        "Android app access requested",
+        f"{user['name']} ({user['email']})",
+        "/admin/app-access",
+        merged_title=lambda n: f"{n} Android app access requests",
+    )
+    return await get_download_access(user)
+
+
+@api_router.post("/contact", status_code=202)
+async def submit_contact(payload: ContactIn, request: Request):
+    ip = request.client.host if request.client else "unknown"
+    throttle(f"contact:{ip}", 5, 3600)
+    throttle(f"contact:{payload.email.lower()}", 3, 3600)
+    await db.contact_messages.insert_one({
+        "message_id": new_id("msg"),
+        "name": payload.name.strip(),
+        "email": payload.email.strip().lower(),
+        "topic": payload.topic,
+        "message": payload.message.strip(),
+        "created_at": utcnow(),
+        "read_at": None,
+    })
+    await notify_admins(
+        db,
+        "contact",
+        f"New message: {payload.topic}",
+        f"From {payload.name.strip()} ({payload.email.strip().lower()})",
+        "/admin/messages",
+        merged_title=lambda n: f"{n} new contact messages",
+    )
+    return Response(status_code=202)
+
+
+_mfa_router, _admin_router = build_admin_routers(db, get_current_session_user)
+api_router.include_router(build_notifications_router(db, get_current_session_user))
+api_router.include_router(build_billing_router(db, get_current_user))
+api_router.include_router(_mfa_router)
+api_router.include_router(_admin_router)
 
 app.include_router(api_router)
 

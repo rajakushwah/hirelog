@@ -40,12 +40,14 @@ def second_user(mongo):
     tok = f"TEST_tok_{uuid.uuid4().hex}"
     now = datetime.now(timezone.utc)
     mongo.users.insert_one({"user_id": uid, "email": f"{uid}@example.com", "name": "TEST Other", "created_at": now})
+    mongo.subscriptions.insert_one({"user_id": uid, "comp_reason": "test", "comp_until": None})
     seed_session(mongo, uid, tok)
     hdr = {"Authorization": f"Bearer {tok}"}
     r = requests.post(f"{API}/applications", headers=hdr, json={"company_name": "TEST_OtherCo", "job_role": "TEST_Role"})
     app_id = r.json()["application_id"]
     yield {"h": hdr, "app_id": app_id, "tok": tok}
     requests.delete(f"{API}/applications/{app_id}", headers=hdr)
+    mongo.subscriptions.delete_one({"user_id": uid})
     mongo.users.delete_one({"user_id": uid})
     mongo.user_sessions.delete_one({"token_hash": token_hash(tok)})
 

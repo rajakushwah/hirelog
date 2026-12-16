@@ -7,17 +7,25 @@ import { ArrowLeft, Images, Camera, FileText, VideoCamera, X } from "phosphor-re
 
 import { apiFetch } from "@/src/api";
 import { Field } from "@/src/components/Field";
+import { DatePickerField, TimePickerField } from "@/src/components/DateTimePickers";
 import { ChipRow } from "@/src/components/ChipRow";
 import { pickFiles, uploadAttachment, PickKind } from "@/src/attachments";
 import { goBack } from "@/src/nav";
+import { todayLocal } from "@/src/util";
 import type { LocalFile } from "@/src/utils/upload";
+import type { Application, Round } from "@/src/types";
 import { DIFFICULTY_LEVELS, INTERVIEW_PLATFORMS, INTERVIEW_RESULTS, INTERVIEW_STATUSES, INTERVIEW_TYPES } from "@/src/constants";
 import { makeStyles, spacing, radius, fontSize, useTheme } from "@/src/theme";
 
 type InterviewType = (typeof INTERVIEW_TYPES)[number];
 
 export default function RoundForm() {
-  const { id, application_id, round_number } = useLocalSearchParams<{ id?: string; application_id?: string; round_number?: string }>();
+  const { id, application_id, round_number, date } = useLocalSearchParams<{
+    id?: string;
+    application_id?: string;
+    round_number?: string;
+    date?: string;
+  }>();
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const styles = useStyles();
@@ -30,7 +38,7 @@ export default function RoundForm() {
     round_number: Number(round_number) || 1,
     round_name: "",
     interview_types: ["Technical"] as InterviewType[],
-    interview_date: new Date().toISOString().slice(0, 10),
+    interview_date: date || todayLocal(),
     interview_time: "",
     duration: "",
     interviewer_name: "",
@@ -44,6 +52,7 @@ export default function RoundForm() {
     difficulty: "Medium",
     notes: "",
   });
+  const [roundNumberTouched, setRoundNumberTouched] = useState(Boolean(round_number));
   const [pending, setPending] = useState<LocalFile[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -53,6 +62,36 @@ export default function RoundForm() {
     queryFn: () => apiFetch<any>(`/rounds/${id}`),
     enabled: isEdit,
   });
+
+  const { data: apps } = useQuery<Application[]>({
+    queryKey: ["apps", "picker"],
+    queryFn: () => apiFetch<Application[]>("/applications?sort=updated_desc"),
+    enabled: !application_id && !isEdit,
+  });
+
+  const { data: appRounds, isFetching: loadingRounds } = useQuery<Round[]>({
+    queryKey: ["rounds-for", form.application_id],
+    queryFn: () => apiFetch<Round[]>(`/rounds?application_id=${encodeURIComponent(form.application_id)}`),
+    enabled: !isEdit && !!form.application_id,
+  });
+
+  useEffect(() => {
+    if (isEdit) return;
+    setForm((f: any) => ({
+      ...f,
+      interview_date: date || todayLocal(),
+      ...(application_id ? { application_id } : {}),
+      ...(round_number ? { round_number: Number(round_number) || 1 } : {}),
+    }));
+    if (round_number) setRoundNumberTouched(true);
+  }, [isEdit, date, application_id, round_number]);
+
+  useEffect(() => {
+    if (isEdit || !form.application_id || !appRounds || roundNumberTouched) return;
+    const maxNum = appRounds.reduce((mx, r) => Math.max(mx, Number(r.round_number) || 0), 0);
+    const nextNum = Math.max(appRounds.length, maxNum) + 1;
+    setForm((f: any) => (f.round_number === nextNum ? f : { ...f, round_number: nextNum }));
+  }, [isEdit, form.application_id, appRounds, roundNumberTouched]);
 
   useEffect(() => {
     if (existing) {
@@ -98,7 +137,6 @@ export default function RoundForm() {
       qc.invalidateQueries({ queryKey: ["attachments", saved.round_id] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
       if (failed.length) {
-        // Round is saved; open it so the user can retry the failed uploads there.
         setPending([]);
         router.replace(`/round/${saved.round_id}` as any);
         return;
@@ -121,12 +159,52 @@ export default function RoundForm() {
       </View>
       <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined} style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={{ padding: spacing.xl, paddingBottom: insets.bottom + spacing.xxxl, gap: spacing.md }} keyboardShouldPersistTaps="handled">
+          {!application_id && !isEdit ? (
+            <View style={{ gap: spacing.xs }}>
+              <Text style={styles.label}>Application *</Text>
+              {(apps?.length ?? 0) === 0 ? (
+                <Pressable onPress={() => router.push("/application/new")} testID="round-need-app">
+                  <Text style={{ color: colors.brandPrimary, fontWeight: "600" }}>Add an application first →</Text>
+                </Pressable>
+              ) : (
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: spacing.xs }}>
+                  {apps!.map((a) => {
+                    const selected = form.application_id === a.application_id;
+                    return (
+                      <Pressable
+                        key={a.application_id}
+                        onPress={() => {
+                          setRoundNumberTouched(false);
+                          set("application_id", a.application_id);
+                        }}
+                        style={[styles.appPickChip, selected && { backgroundColor: colors.brandPrimary, borderColor: colors.brandPrimary }]}
+                      >
+                        <Text style={{ color: selected ? colors.onBrandPrimary : colors.onSurfaceTertiary, fontWeight: "600", fontSize: fontSize.sm }}>
+                          {a.company_name} — {a.job_role}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              )}
+            </View>
+          ) : null}
+
           <Field label="Round name *" value={form.round_name} onChangeText={(v: string) => set("round_name", v)} testID="field-round-name" />
-          <Field label="Round number" value={String(form.round_number)} onChangeText={(v: string) => set("round_number", Number(v) || 1)} keyboardType="number-pad" />
+          <Field
+            label={loadingRounds && !roundNumberTouched ? "Round number (calculating…)" : "Round number"}
+            value={String(form.round_number)}
+            onChangeText={(v: string) => {
+              setRoundNumberTouched(true);
+              set("round_number", Number(v) || 1);
+            }}
+            keyboardType="number-pad"
+            testID="field-round-number"
+          />
           <Text style={styles.label}>Type (choose one or more)</Text>
           <ChipRow multi options={INTERVIEW_TYPES} value={form.interview_types} onChange={(v) => set("interview_types", v)} testID="round-type" />
-          <Field label="Date (YYYY-MM-DD)" value={form.interview_date} onChangeText={(v: string) => set("interview_date", v)} />
-          <Field label="Time" value={form.interview_time} onChangeText={(v: string) => set("interview_time", v)} />
+          <DatePickerField label="Date" value={form.interview_date} onChange={(v) => set("interview_date", v)} testID="field-round-date" />
+          <TimePickerField label="Time" value={form.interview_time} onChange={(v) => set("interview_time", v)} allowClear testID="field-round-time" />
           <Field label="Duration" value={form.duration} onChangeText={(v: string) => set("duration", v)} />
           <Field label="Interviewer name" value={form.interviewer_name} onChangeText={(v: string) => set("interviewer_name", v)} />
           <Field label="Interviewer designation" value={form.interviewer_designation} onChangeText={(v: string) => set("interviewer_designation", v)} />
@@ -186,9 +264,19 @@ export default function RoundForm() {
 const useStyles = makeStyles((c) => ({
   wrap: { flex: 1, backgroundColor: c.surface },
   header: { flexDirection: "row", alignItems: "center", paddingHorizontal: spacing.lg, paddingVertical: spacing.sm, gap: spacing.md },
-  back: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" },
+  back: { width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center" },
   title: { fontSize: fontSize.xl, fontWeight: "800", color: c.onSurface },
   label: { fontSize: fontSize.sm, color: c.muted, fontWeight: "700", marginTop: spacing.sm },
+  appPickChip: {
+    height: 36,
+    paddingHorizontal: spacing.md,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    borderColor: c.border,
+    backgroundColor: c.surfaceTertiary,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   uploadRow: { flexDirection: "row", gap: spacing.sm },
   upBtn: { flex: 1, height: 48, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: spacing.xs, backgroundColor: c.brandTertiary, borderRadius: radius.md },
   upText: { color: c.onBrandTertiary, fontWeight: "700", fontSize: fontSize.sm },
