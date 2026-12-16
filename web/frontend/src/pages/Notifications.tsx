@@ -1,8 +1,10 @@
-import type { ComponentType } from "react";
-import { useNavigate } from "react-router-dom";
+import { useState, type ComponentType, type FormEvent } from "react";
+import { Link, useNavigate } from "react-router-dom";
 import {
   Bell, Checks, Crown, DeviceMobile, DownloadSimple, EnvelopeSimple, ShieldCheck, UserPlus, type IconProps,
 } from "@phosphor-icons/react";
+import { useAuth } from "../auth";
+import { CodeField, useMfaState, useMfaVerify } from "../components/Mfa";
 import { ErrorNote, InlineSpinner, Spinner } from "../components/ui";
 import {
   safeLink, timeAgo, useMarkRead, useNotificationPrefs, useNotifications, useSavePref, useUnreadCount,
@@ -79,7 +81,48 @@ function Preferences() {
   );
 }
 
+function AdminNotificationsLock({ enabled }: { enabled: boolean }) {
+  const [code, setCode] = useState("");
+  const verify = useMfaVerify();
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (code.length === 6) verify.mutate(code);
+  };
+
+  return (
+    <div className="card stack" style={{ marginBottom: 16 }}>
+      <div className="row" style={{ gap: 12 }}>
+        <span className="icon-box sm"><ShieldCheck size={20} weight="bold" /></span>
+        <div className="grow">
+          <strong>{enabled ? "Admin notifications are locked" : "Set up two-step sign-in"}</strong>
+          <span className="small">
+            {enabled
+              ? "Enter your authenticator code to view admin notifications in this session."
+              : "Admin notifications are hidden until two-step sign-in is set up."}
+          </span>
+        </div>
+      </div>
+      {enabled ? (
+        <form className="stack" onSubmit={submit}>
+          <CodeField value={code} onChange={setCode} autoFocus={false} />
+          <ErrorNote error={verify.error} />
+          <button className="btn btn-primary sm" type="submit" disabled={code.length !== 6 || verify.isPending} style={{ alignSelf: "flex-start" }}>
+            {verify.isPending ? "Unlocking…" : "Unlock admin notifications"}
+          </button>
+        </form>
+      ) : (
+        <Link className="btn btn-primary sm" to="/admin" style={{ alignSelf: "flex-start" }}>
+          Set up two-step sign-in
+        </Link>
+      )}
+    </div>
+  );
+}
+
 export function Notifications() {
+  const { user } = useAuth();
+  const { data: mfa } = useMfaState(!!user?.is_admin);
+  const adminLocked = !!user?.is_admin && !!mfa && (!mfa.enabled || !mfa.verified);
   const list = useNotifications();
   const { data: unread = 0 } = useUnreadCount();
   const mark = useMarkRead();
@@ -99,16 +142,21 @@ export function Notifications() {
         ) : null}
       </div>
 
+      <ErrorNote error={mark.error} />
+      {adminLocked && mfa ? <AdminNotificationsLock enabled={mfa.enabled} /> : null}
+
       {list.isPending ? (
         <Spinner />
       ) : list.error ? (
         <ErrorNote error={list.error} />
       ) : items.length === 0 ? (
-        <div className="empty">
-          <div className="empty-circle"><Bell size={28} weight="fill" /></div>
-          <h3>No notifications yet</h3>
-          <p>Updates about your account will show up here.</p>
-        </div>
+        adminLocked ? null : (
+          <div className="empty">
+            <div className="empty-circle"><Bell size={28} weight="fill" /></div>
+            <h3>No notifications yet</h3>
+            <p>Updates about your account will show up here.</p>
+          </div>
+        )
       ) : (
         <div className="list">
           {items.map((n) => <Item key={n.notification_id} n={n} />)}

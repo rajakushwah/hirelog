@@ -82,6 +82,7 @@ async def _add(db: AsyncSession, user_ids: list[str], kind: str, title: str, bod
                 recent.count += 1
                 recent.title = merged_title(recent.count)[:120]
                 recent.body = body[:500]
+                recent.link = link
                 recent.created_at = now
                 continue
         db.add(Notification(user_id=uid, kind=kind, admin_only=KINDS[kind].audience == "admins",

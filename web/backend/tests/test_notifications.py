@@ -96,12 +96,13 @@ async def test_contact_message_notifies_admins(admin, anon):
 
 async def test_similar_events_are_merged(admin):
     async with get_sessionmaker()() as db:
-        for _ in range(3):
-            await notify_admins(db, "apk_download", "Android app downloaded", "someone", "/admin",
+        for i in range(3):
+            await notify_admins(db, "apk_download", "Android app downloaded", f"user{i}", f"/admin/users/u{i}",
                                 merged_title=lambda n: f"{n} Android app downloads")
         await db.commit()
     hits = [n for n in await _items(admin) if n["kind"] == "apk_download"]
     assert hits[0]["count"] >= 3 and hits[0]["title"].endswith("Android app downloads")
+    assert hits[0]["body"] == "user2" and hits[0]["link"] == "/admin/users/u2"
 
 
 async def test_read_one_and_read_all(admin):
@@ -125,6 +126,9 @@ async def test_paging(member):
     assert len(r["items"]) == 30 and r["has_more"] is True
     older = await _items(member, before=r["items"][-1]["created_at"])
     assert older and all(o["created_at"] < r["items"][-1]["created_at"] for o in older)
+    naive_before = r["items"][-1]["created_at"].replace("Z", "").split("+")[0]
+    older_naive = await _items(member, before=naive_before)
+    assert [o["notification_id"] for o in older_naive] == [o["notification_id"] for o in older]
 
 
 async def test_preferences(admin, member):

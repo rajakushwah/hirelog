@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query, Response
@@ -64,8 +64,10 @@ def _visible(sess: UserSession):
 async def list_notifications(sess: CurrentSession, db: DB, before: Optional[datetime] = Query(None)) -> NotificationPage:
     stmt = select(Notification).where(*_visible(sess))
     if before is not None:
+        if before.tzinfo is None:
+            before = before.replace(tzinfo=timezone.utc)
         stmt = stmt.where(Notification.created_at < before)
-    rows = list(await db.scalars(stmt.order_by(Notification.created_at.desc()).limit(PAGE + 1)))
+    rows = list(await db.scalars(stmt.order_by(Notification.created_at.desc(), Notification.notification_id.desc()).limit(PAGE + 1)))
     return NotificationPage(items=rows[:PAGE], has_more=len(rows) > PAGE)
 
 

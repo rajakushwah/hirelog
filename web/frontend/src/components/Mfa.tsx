@@ -9,8 +9,8 @@ type MfaSetup = { secret: string; uri: string; qr: string };
 
 export const MFA_REAUTH = "mfa_reauth_required";
 
-export function useMfaState() {
-  return useQuery({ queryKey: ["mfa"], queryFn: () => api<MfaState>("/auth/mfa"), staleTime: 60_000 });
+export function useMfaState(enabled = true) {
+  return useQuery({ queryKey: ["mfa"], queryFn: () => api<MfaState>("/auth/mfa"), staleTime: 60_000, enabled });
 }
 
 /** Sends a fresh authenticator code, for admin actions that need one entered in the last few minutes. */
@@ -18,7 +18,17 @@ export async function verifyMfaCode(code: string): Promise<void> {
   await api("/auth/mfa/verify", { json: { code } });
 }
 
-export function CodeField({ value, onChange, label = "6-digit code from your authenticator app" }: { value: string; onChange: (v: string) => void; label?: string }) {
+export function CodeField({
+  value,
+  onChange,
+  label = "6-digit code from your authenticator app",
+  autoFocus = true,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  label?: string;
+  autoFocus?: boolean;
+}) {
   return (
     <Field
       label={label}
@@ -28,7 +38,7 @@ export function CodeField({ value, onChange, label = "6-digit code from your aut
       autoComplete="one-time-code"
       pattern="[0-9]{6}"
       placeholder="123456"
-      autoFocus
+      autoFocus={autoFocus}
     />
   );
 }
@@ -63,8 +73,13 @@ function useMfaAction(path: string) {
     onSuccess: (state) => {
       qc.setQueryData(["mfa"], state);
       qc.invalidateQueries({ queryKey: ["admin"] });
+      qc.invalidateQueries({ queryKey: ["notifications"] });
     },
   });
+}
+
+export function useMfaVerify() {
+  return useMfaAction("/auth/mfa/verify");
 }
 
 function MfaSetupCard() {
@@ -109,7 +124,7 @@ function MfaSetupCard() {
 
 function MfaVerifyCard() {
   const [code, setCode] = useState("");
-  const verify = useMfaAction("/auth/mfa/verify");
+  const verify = useMfaVerify();
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (code.length === 6) verify.mutate(code);

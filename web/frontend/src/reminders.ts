@@ -23,6 +23,7 @@ export function useReminderSetting(): [boolean, (on: boolean) => Promise<string 
     if (!next) {
       localStorage.removeItem(ENABLED_KEY);
       setOn(false);
+      window.dispatchEvent(new Event("reminders:changed"));
       return null;
     }
     if (!remindersSupported()) return "This browser doesn't support notifications.";
@@ -60,7 +61,7 @@ export function useInterviewReminders() {
   const { data } = useQuery({
     queryKey: ["rounds", "reminders"],
     queryFn: () => api<Round[]>(`/rounds?upcoming=true&today=${todayLocal()}`),
-    enabled: enabled && remindersSupported(),
+    enabled: enabled && remindersSupported() && Notification.permission === "granted",
     refetchInterval: 15 * 60_000,
   });
 
@@ -76,12 +77,16 @@ export function useInterviewReminders() {
           const key = `${r.round_id}:${lead.ms}:${start.getTime()}`;
           const until = start.getTime() - now;
           if (!sent[key] && until <= lead.ms && until > lead.ms - lead.window) {
-            new Notification(`${r.company_name} interview ${lead.label}`, {
-              body: `R${r.round_number} · ${r.round_name} at ${r.interview_time}`,
-              tag: key,
-              icon: "/icon.png",
-            });
-            sent[key] = now;
+            try {
+              new Notification(`${r.company_name} interview ${lead.label}`, {
+                body: `R${r.round_number} · ${r.round_name} at ${r.interview_time}`,
+                tag: key,
+                icon: "/icon.png",
+              });
+              sent[key] = now;
+            } catch {
+              /* Some mobile browsers expose window.Notification but disallow direct construction. */
+            }
           }
         }
       }
